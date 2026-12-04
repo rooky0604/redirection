@@ -7498,9 +7498,38 @@ function renderHome(res, redirects) {
       }
       ${linksList}
       ${
-        // Email de contact (page Personnalisation) : ouvre la messagerie du visiteur.
+        // Email de contact (page Personnalisation) : ouvre la messagerie du visiteur ; le petit
+        // bouton 📋 copie l'adresse (pratique sans messagerie configuree).
         siteConfig.contactEmail
-          ? `<a href="mailto:${escapeHtml(siteConfig.contactEmail)}" class="link-button secondary" style="position:relative;display:flex;width:100%;margin:18px 0 6px;padding:14px 18px;font-weight:700;gap:8px;">✉️ Me contacter : ${escapeHtml(siteConfig.contactEmail)}</a>`
+          ? `<div style="display:flex;gap:8px;width:100%;margin:18px 0 6px;">
+              <a href="mailto:${escapeHtml(siteConfig.contactEmail)}" class="link-button secondary" style="position:relative;display:flex;flex:1;min-width:0;margin:0;padding:14px 18px;font-weight:700;gap:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">✉️ Me contacter : ${escapeHtml(siteConfig.contactEmail)}</a>
+              <button type="button" id="copy-contact-email" data-email="${escapeHtml(siteConfig.contactEmail)}" class="link-button secondary" title="Copier l'adresse" aria-label="Copier l'adresse email" style="position:relative;display:flex;align-items:center;justify-content:center;flex:0 0 auto;margin:0;padding:14px 16px;font-weight:700;cursor:pointer;">📋</button>
+            </div>
+            <script>
+              (function () {
+                var btn = document.getElementById("copy-contact-email");
+                if (!btn) return;
+                btn.addEventListener("click", function () {
+                  var email = btn.getAttribute("data-email") || "";
+                  var done = function () {
+                    btn.textContent = "✅";
+                    btn.title = "Adresse copiée";
+                    setTimeout(function () { btn.textContent = "📋"; btn.title = "Copier l'adresse"; }, 1500);
+                  };
+                  var fallback = function () {
+                    var area = document.createElement("textarea");
+                    area.value = email;
+                    document.body.appendChild(area);
+                    area.select();
+                    document.execCommand("copy");
+                    area.remove();
+                    done();
+                  };
+                  if (navigator.clipboard) navigator.clipboard.writeText(email).then(done, fallback);
+                  else fallback();
+                });
+              })();
+            </script>`
           : ""
       }
     </section>
