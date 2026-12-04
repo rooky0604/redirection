@@ -631,12 +631,20 @@ const handleRequest = async (req, res) => {
         return;
       }
 
+      // Email de contact (optionnel) : bouton « Me contacter » sur la page publique.
+      const contactEmail = (form.contactEmail || "").trim();
+      if (contactEmail && !isValidContactEmail(contactEmail)) {
+        redirect(res, "/admin/site?error=Adresse%20email%20invalide");
+        return;
+      }
+
       writeSiteConfig({
         title: (form.title || "").trim(),
         badge: (form.badge || "").trim(),
         tagline: (form.tagline || "").trim(),
         logoUrl,
-        faviconUrl
+        faviconUrl,
+        contactEmail
       });
       redirect(res, "/admin/site?success=Personnalisation%20enregistree");
       return;
@@ -1629,6 +1637,11 @@ function writeSiteConfig(nextConfig) {
   fs.writeFileSync(SITE_CONFIG_FILE(), `${JSON.stringify(merged, null, 2)}\n`, "utf8");
 }
 
+function isValidContactEmail(value) {
+  const email = String(value || "").trim();
+  return email.length <= 120 && /^[^\s@<>"']+@[^\s@<>"']+\.[^\s@<>"']+$/.test(email);
+}
+
 function getSiteConfig() {
   const config = readSiteConfig();
   return {
@@ -1637,6 +1650,7 @@ function getSiteConfig() {
     tagline: String(config.tagline || "").trim() || DEFAULT_SITE_CONFIG.tagline,
     logoUrl: String(config.logoUrl || "").trim(),
     faviconUrl: String(config.faviconUrl || "").trim(),
+    contactEmail: isValidContactEmail(config.contactEmail) ? String(config.contactEmail).trim() : "",
     groupOrder: Array.isArray(config.groupOrder) ? config.groupOrder.filter((v) => typeof v === "string") : []
   };
 }
@@ -2945,6 +2959,10 @@ function renderSiteSettings(res, flash, siteConfig, redirects = []) {
         <label>
           <span>Texte de presentation</span>
           <input type="text" name="tagline" placeholder="Retrouvez ici tous mes liens et comptes officiels." value="${escapeHtml(siteConfig.tagline)}" />
+        </label>
+        <label>
+          <span>Email de contact (optionnel, bouton « Me contacter » sur la page publique)</span>
+          <input type="email" name="contactEmail" placeholder="contact@exemple.com" value="${escapeHtml(siteConfig.contactEmail)}" />
         </label>
         <div class="form-actions">
           <button type="submit">Enregistrer</button>
@@ -7479,6 +7497,12 @@ function renderHome(res, redirects) {
           : ""
       }
       ${linksList}
+      ${
+        // Email de contact (page Personnalisation) : ouvre la messagerie du visiteur.
+        siteConfig.contactEmail
+          ? `<a href="mailto:${escapeHtml(siteConfig.contactEmail)}" class="link-button secondary" style="position:relative;display:flex;width:100%;margin:18px 0 6px;padding:14px 18px;font-weight:700;gap:8px;">✉️ Me contacter : ${escapeHtml(siteConfig.contactEmail)}</a>`
+          : ""
+      }
     </section>
     <footer class="site-footer">
       <a href="/admin" class="footer-link">Administration</a>
