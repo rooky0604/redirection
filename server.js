@@ -1048,8 +1048,8 @@ const handleRequest = async (req, res) => {
       }
 
       const source = rawSource ? normalizeSource(rawSource) : generatePlaceholderSource();
-      const target = (form.target || "").trim();
       const allRedirects = readRedirects();
+      const target = completeTargetScheme((form.target || "").trim(), allRedirects);
       const editIndex = originalSource ? allRedirects.findIndex((item) => item.source === originalSource) : -1;
       const existingRedirects = allRedirects.filter((item) => item.source !== originalSource);
 
@@ -1865,6 +1865,26 @@ function normalizeSource(input) {
   }
 
   return normalizePath(trimmed);
+}
+
+// Une cible saisie sans http(s):// (ex. « youtube.com/xyz ») est un site externe, sauf si elle
+// correspond a une source deja enregistree (redirection interne).
+function completeTargetScheme(target, redirects = []) {
+  if (!target || parseAbsoluteTarget(target) || target.startsWith("/")) {
+    return target;
+  }
+  const hostPart = target.split(/[/?#]/)[0];
+  if (!hostPart.includes(".")) {
+    return target;
+  }
+  try {
+    const normalized = normalizeSource(target);
+    if (redirects.some((item) => item.source === normalized)) {
+      return target;
+    }
+  } catch {}
+  const candidate = `https://${target}`;
+  return parseAbsoluteTarget(candidate) ? candidate : target;
 }
 
 function validateRedirectInput(source, target, redirects = []) {
