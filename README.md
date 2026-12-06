@@ -62,6 +62,26 @@ Image sur Discord : dans `/admin/planning`, collez le webhook d'un salon. Le pro
 - La GitHub Action `verify-setup-script.yml` de ce depot verifie que `setup/Mon-Setup-Twitch.ps1.sha256` correspond a la copie **et** que la copie a la meme empreinte que le depot public (et que le script reste ASCII, LF, sans erreur de syntaxe).
 - La ligne PowerShell lit l'empreinte dans le depot public (raw.githubusercontent.com) et ne lance le script que si elle est identique ; lance depuis un fichier, le script compare lui-meme son empreinte au depot. Dans les deux cas il affiche sa version, le lien du depot et `/setup/verification`, ce qu'il va faire, et demande de valider l'operation (O).
 - Page publique **`/setup/verification`** : ce que fait le script, empreinte du fichier servi comparee au depot public, liens (depot, code, .sha256, versions, historique, verifications), ligne PowerShell et commande `Get-FileHash`. Lien sur `/admin/setup` seulement (ligne "Liste generee par un script public..." sous l'apercu et bouton "Page de verification"), pas sur `/setup`.
+
+## Export TikTok pour Rooky Bot
+
+La page admin `/admin/tiktok-export` récupère les publications publiques d'un compte TikTok avec `yt-dlp` et télécharge un fichier JSON. Elle accepte un `@compte` ou l'URL complète du profil, de 1 à 500 publications.
+
+Chaque vidéo contient notamment `videoKey` (identifiant TikTok stable), `url`, `description`, `author` et `publishedAt`. Le document porte le schéma `rooky.tiktok-publications`, une version et une empreinte SHA-256. Le bot peut ainsi comparer `videoKey` avec ses clés `igxpost` et `ytxpost` pour repérer les Reels ou Shorts manquants sans doublon.
+
+Le fichier est généré à la demande et n'est pas conservé dans `DATA_DIR`. L'image Docker installe la dernière version de `yt-dlp` à chaque build, TikTok changeant régulièrement son site.
+
+### Navigateur local (session TikTok sur le PC)
+
+Sous Windows, double-cliquer sur `Lancer-Export-TikTok.cmd` (ou lancer `npm run tiktok:browser`). L'outil :
+
+1. ouvre Edge ou Chrome avec un profil isolé dans `%LOCALAPPDATA%\RookyTikTokBrowser` ;
+2. ouvre le vrai site `https://www.tiktok.com/` et une page de contrôle locale sur `127.0.0.1` ;
+3. laisse l'utilisateur se connecter directement chez TikTok et ouvrir son profil ;
+4. fait défiler la grille visible via le protocole DevTools local ;
+5. télécharge le même format `rooky.tiktok-publications` que l'export serveur.
+
+Le mot de passe, les cookies et la session ne quittent jamais le PC. Fermer la fenêtre de terminal arrête la page de contrôle locale ; le profil isolé est conservé pour le prochain lancement.
 - **Publier une nouvelle version** : dans `mon-setup-twitch`, modifier le script et `$SetupVersion`, `sha256sum Mon-Setup-Twitch.ps1 > Mon-Setup-Twitch.ps1.sha256`, ajouter la ligne au tableau du README, commit + tag `vX.Y.Z` + release ; puis copier les deux fichiers dans `setup/` ici et pousser.
 
 ## Persistance Dokploy

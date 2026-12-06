@@ -4,6 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const { URL } = require("url");
+const { buildTikTokExport } = require("./tiktok-export");
 
 const ROOT_DIR = __dirname;
 const STORAGE_DIR = process.env.DATA_DIR
@@ -601,6 +602,33 @@ const handleRequest = async (req, res) => {
         : null;
       const activeTab = url.searchParams.get("tab") || "";
       return renderAdmin(res, redirects, getFlashMessage(url), editingRedirect, activeTab);
+    }
+
+    if (pathname === "/admin/tiktok-export" && method === "GET") {
+      if (!isAuthenticated(req)) return redirect(res, "/login");
+      return renderTikTokExport(res, getFlashMessage(url));
+    }
+
+    if (pathname === "/admin/tiktok-export" && method === "POST") {
+      if (!isAuthenticated(req)) return redirect(res, "/login");
+      const form = await parseForm(req);
+      try {
+        const doc = await buildTikTokExport(form.account, form.limit);
+        const account = doc.source.account.replace(/^@/, "").replace(/[^\w.-]+/g, "-");
+        const date = doc.exportedAt.slice(0, 10);
+        const body = JSON.stringify(doc, null, 2) + "\n";
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": `attachment; filename="tiktok-${account}-${date}.json"`,
+          "Content-Length": Buffer.byteLength(body),
+          "Cache-Control": "no-store",
+        });
+        res.end(body);
+      } catch (error) {
+        console.error("[tiktok-export]", error.message);
+        redirect(res, `/admin/tiktok-export?error=${encodeURIComponent(error.message || "Export TikTok impossible.")}`);
+      }
+      return;
     }
 
     if (pathname === "/admin/site" && method === "GET") {
@@ -7653,6 +7681,58 @@ function renderMessages(flash) {
   return parts.join("");
 }
 
+function renderTikTokExport(res, flash = {}) {
+  const content = `
+    <header class="topbar">
+      <div>
+        <h1>Export des publications TikTok</h1>
+        <p>Récupère les URL et les descriptions d'un compte dans un fichier JSON prêt à être comparé par Rooky Bot.</p>
+      </div>
+    </header>
+    ${renderMessages(flash)}
+    <section class="card">
+      <h2 style="margin-top:0">Créer un export</h2>
+      <p style="color:var(--muted);line-height:1.55">Le traitement peut durer quelques minutes. Le fichier est téléchargé directement et n'est pas conservé sur le site.</p>
+      <form method="post" action="/admin/tiktok-export" class="form-grid" id="tiktok-export-form">
+        <label>
+          <span>Compte ou URL du profil TikTok</span>
+          <input type="text" name="account" required autocomplete="off" placeholder="@moncompte ou https://www.tiktok.com/@moncompte" />
+        </label>
+        <label>
+          <span>Nombre maximal de publications</span>
+          <input type="number" name="limit" min="1" max="500" value="200" required />
+        </label>
+        <button type="submit" id="tiktok-export-submit">Récupérer et télécharger le fichier</button>
+      </form>
+      <p id="tiktok-export-state" style="display:none;color:var(--muted);margin:14px 0 0">⏳ Lecture du profil TikTok et récupération des descriptions… Ne ferme pas cette page.</p>
+    </section>
+    <section class="card">
+      <h2 style="margin-top:0">Contenu du fichier</h2>
+      <ul style="line-height:1.65;color:var(--muted)">
+        <li>identifiant stable <code>videoKey</code> utilisé pour détecter les doublons ;</li>
+        <li>URL TikTok canonique et description complète ;</li>
+        <li>auteur, date de publication, durée et statistiques disponibles ;</li>
+        <li>version du format et empreinte SHA-256 pour vérifier le fichier.</li>
+      </ul>
+      <p style="margin-bottom:0;color:var(--muted)">Le bot devra comparer <code>videoKey</code> avec ses publications Instagram et YouTube déjà enregistrées, puis proposer uniquement les vidéos manquantes.</p>
+    </section>
+    <script>
+      (function () {
+        var form = document.getElementById("tiktok-export-form");
+        var button = document.getElementById("tiktok-export-submit");
+        var state = document.getElementById("tiktok-export-state");
+        form.addEventListener("submit", function () {
+          button.disabled = true;
+          button.textContent = "Récupération en cours…";
+          state.style.display = "block";
+          setTimeout(function () { button.disabled = false; button.textContent = "Créer un nouvel export"; }, 120000);
+        });
+      })();
+    </script>`;
+  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(renderPage("Export TikTok", content, { side: { who: "admin", active: "admin-tiktok-export" } }));
+}
+
 // Menu lateral selon la personne connectee : side = { who: "admin" | "streamer" | "modo", active,
 // unread, canTickets, logout }. Un element avec sous-menu ouvre un panneau juste a cote.
 function renderSideNav(side) {
@@ -7684,6 +7764,7 @@ function renderSideNav(side) {
     parts.push(link("site", "/admin/site", "\ud83c\udfa8", "Personnalisation"));
     parts.push(link("monitoring", "/admin/monitoring", "\ud83d\udce1", "Monitoring"));
     parts.push(link("admin-planning", "/admin/planning", "\ud83d\uddd3\ufe0f", "Planning"));
+    parts.push(link("admin-tiktok-export", "/admin/tiktok-export", "\ud83c\udfac", "Export TikTok"));
     parts.push(link("admin-setup", "/admin/setup", "\ud83d\udda5\ufe0f", "Mon setup"));
     parts.push(`<div class="side-sep"></div><div class="side-label">Equipe</div>`);
   }
