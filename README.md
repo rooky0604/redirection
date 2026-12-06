@@ -67,6 +67,8 @@ Image sur Discord : dans `/admin/planning`, collez le webhook d'un salon. Le pro
 
 La page admin `/admin/tiktok-export` récupère les publications publiques d'un compte TikTok avec `yt-dlp` et télécharge un fichier JSON. Elle accepte un `@compte` ou l'URL complète du profil, de 1 à 500 publications.
 
+Un sélecteur permet aussi de télécharger un **CSV** (UTF-8 avec BOM, séparateur virgule, une ligne par vidéo : `videoKey`, `url`, `description`, `publishedAt`, `durationSeconds`, `views`, `likes`, `comments`, `shares`, `author`) importable directement dans Google Sheets ou Excel. Le JSON reste le format par défaut pour Rooky Bot.
+
 Chaque vidéo contient notamment `videoKey` (identifiant TikTok stable), `url`, `description`, `author` et `publishedAt`. Le document porte le schéma `rooky.tiktok-publications`, une version et une empreinte SHA-256. Le bot peut ainsi comparer `videoKey` avec ses clés `igxpost` et `ytxpost` pour repérer les Reels ou Shorts manquants sans doublon.
 
 Le fichier est généré à la demande et n'est pas conservé dans `DATA_DIR`. L'image Docker installe la dernière version de `yt-dlp` à chaque build, TikTok changeant régulièrement son site.

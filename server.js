@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const { URL } = require("url");
-const { buildTikTokExport } = require("./tiktok-export");
+const { buildTikTokExport, tikTokExportToCsv } = require("./tiktok-export");
 
 const ROOT_DIR = __dirname;
 const STORAGE_DIR = process.env.DATA_DIR
@@ -616,10 +616,11 @@ const handleRequest = async (req, res) => {
         const doc = await buildTikTokExport(form.account, form.limit);
         const account = doc.source.account.replace(/^@/, "").replace(/[^\w.-]+/g, "-");
         const date = doc.exportedAt.slice(0, 10);
-        const body = JSON.stringify(doc, null, 2) + "\n";
+        const asCsv = form.format === "csv";
+        const body = asCsv ? tikTokExportToCsv(doc) : JSON.stringify(doc, null, 2) + "\n";
         res.writeHead(200, {
-          "Content-Type": "application/json; charset=utf-8",
-          "Content-Disposition": `attachment; filename="tiktok-${account}-${date}.json"`,
+          "Content-Type": asCsv ? "text/csv; charset=utf-8" : "application/json; charset=utf-8",
+          "Content-Disposition": `attachment; filename="tiktok-${account}-${date}.${asCsv ? "csv" : "json"}"`,
           "Content-Length": Buffer.byteLength(body),
           "Cache-Control": "no-store",
         });
@@ -7702,6 +7703,13 @@ function renderTikTokExport(res, flash = {}) {
           <span>Nombre maximal de publications</span>
           <input type="number" name="limit" min="1" max="500" value="200" required />
         </label>
+        <label>
+          <span>Format du fichier</span>
+          <select name="format">
+            <option value="json" selected>JSON (Rooky Bot)</option>
+            <option value="csv">CSV (Google Sheets / Excel)</option>
+          </select>
+        </label>
         <button type="submit" id="tiktok-export-submit">Récupérer et télécharger le fichier</button>
       </form>
       <p id="tiktok-export-state" style="display:none;color:var(--muted);margin:14px 0 0">⏳ Lecture du profil TikTok et récupération des descriptions… Ne ferme pas cette page.</p>
@@ -7714,6 +7722,7 @@ function renderTikTokExport(res, flash = {}) {
         <li>auteur, date de publication, durée et statistiques disponibles ;</li>
         <li>version du format et empreinte SHA-256 pour vérifier le fichier.</li>
       </ul>
+      <p style="color:var(--muted);line-height:1.55">Le format <strong>CSV</strong> contient une ligne par vidéo (clé, URL, description, date, durée, statistiques). Dans Google Sheets : <em>Fichier → Importer → Importer</em>, puis choisir le fichier.</p>
       <p style="margin-bottom:0;color:var(--muted)">Le bot devra comparer <code>videoKey</code> avec ses publications Instagram et YouTube déjà enregistrées, puis proposer uniquement les vidéos manquantes.</p>
     </section>
     <script>

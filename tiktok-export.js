@@ -121,4 +121,28 @@ async function buildTikTokExport(input, requestedLimit) {
   };
 }
 
-module.exports = { buildTikTokExport, normalizeAccount };
+function csvCell(value) {
+  let text = value === null || value === undefined ? "" : String(value);
+  // Empêche Google Sheets/Excel d'interpréter une description comme une formule.
+  if (/^[=+@\t\r]/.test(text)) text = `'${text}`;
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+// Identifiants TikTok (19 chiffres) : sans ="…", Sheets/Excel les arrondissent en notation scientifique.
+function csvTextId(value) {
+  return value ? `="${String(value).replace(/"/g, "")}"` : "";
+}
+
+function tikTokExportToCsv(doc) {
+  const header = ["videoKey", "url", "description", "publishedAt", "durationSeconds", "views", "likes", "comments", "shares", "author"];
+  const rows = doc.videos.map((video) => {
+    const stats = video.stats || {};
+    return [csvTextId(video.videoKey), video.url, video.description, video.publishedAt, video.durationSeconds,
+      stats.views, stats.likes, stats.comments, stats.shares, csvTextId(video.author)];
+  });
+  // BOM UTF-8 pour que les accents et emojis soient bien lus à l'import.
+  const line = (row) => row.map((cell, index) => (index === 0 || index === 9) && cell ? `"${cell.replace(/"/g, '""')}"` : csvCell(cell)).join(",");
+  return "\ufeff" + [header.map(csvCell).join(","), ...rows.map(line)].join("\r\n") + "\r\n";
+}
+
+module.exports = { buildTikTokExport, tikTokExportToCsv, normalizeAccount };
