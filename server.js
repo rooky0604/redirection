@@ -3759,7 +3759,7 @@ function renderPublicPlanning(res, doc) {
             })
             .join("");
       return `
-      <section class="pw-day${isToday ? " is-today" : ""}${isPast ? " is-past" : ""}${streams.length ? " has-stream" : ""}"${
+      <section class="pw-day${isToday ? " is-today" : ""}${isPast ? " is-past" : ""}${streams.length ? " has-stream" : ""}" data-date="${escapeHtml(date)}"${
         streams.length ? ` tabindex="0" role="button" aria-label="Voir ${isToday ? "aujourd'hui" : escapeHtml(name)} en grand"` : ""
       }>
         <header class="pw-day-head">
@@ -3911,33 +3911,77 @@ function renderPublicPlanning(res, doc) {
     <script>
       (() => {
         // Clic sur un jour : le meme contenu, en grand, dans une fenetre (Echap, croix ou clic a cote ferme).
+        // Ecoute sur le document : les jours sont remplaces quand le planning se met a jour.
         const dialog = document.querySelector(".pw-zoom");
-        if (!dialog || typeof dialog.showModal !== "function") return;
+        const canZoom = Boolean(dialog) && typeof dialog.showModal === "function";
         const slot = dialog.querySelector(".pw-zoom-day");
-        const open = (day) => {
+        const fill = (day) => {
           const copy = day.cloneNode(true);
           copy.removeAttribute("tabindex");
           copy.removeAttribute("role");
           copy.removeAttribute("aria-label");
           slot.replaceChildren(copy);
-          dialog.showModal();
         };
-        document.querySelectorAll(".pw-week .pw-day.has-stream").forEach((day) => {
-          day.addEventListener("click", (event) => {
-            if (event.target.closest("a")) return;
-            open(day);
+        const dayOf = (event) => event.target.closest(".pw-week .pw-day.has-stream");
+        if (canZoom) {
+          document.addEventListener("click", (event) => {
+            const day = dayOf(event);
+            if (!day || event.target.closest("a")) return;
+            fill(day);
+            dialog.showModal();
           });
-          day.addEventListener("keydown", (event) => {
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              open(day);
+          document.addEventListener("keydown", (event) => {
+            const day = dayOf(event);
+            if (!day || event.target !== day || (event.key !== "Enter" && event.key !== " ")) return;
+            event.preventDefault();
+            fill(day);
+            dialog.showModal();
+          });
+          dialog.querySelector(".pw-zoom-close").addEventListener("click", () => dialog.close());
+          dialog.addEventListener("click", (event) => {
+            if (event.target === dialog) dialog.close();
+          });
+        }
+
+        // Mise a jour sans recharger : la page est relue en arriere-plan et seules les parties
+        // changees sont remplacees (ni clignotement, ni saut de defilement).
+        const patch = (current, next) => {
+          if (current.isEqualNode(next)) return;
+          if (current.matches(".pw, .pw-week") && current.children.length === next.children.length) {
+            const fresh = [...next.children];
+            [...current.children].forEach((child, i) => patch(child, fresh[i]));
+          } else {
+            current.replaceWith(document.importNode(next, true));
+          }
+        };
+        const findDay = (date) => document.querySelector('.pw-week .pw-day.has-stream[data-date="' + date + '"]');
+        let busy = false;
+        const refresh = async () => {
+          if (busy || document.hidden) return;
+          busy = true;
+          try {
+            const res = await fetch("/planning", { cache: "no-store", signal: AbortSignal.timeout(10000) });
+            if (!res.ok) return;
+            const next = new DOMParser().parseFromString(await res.text(), "text/html").querySelector("main.pw");
+            const current = document.querySelector("main.pw");
+            if (!next || !current || current.isEqualNode(next)) return;
+            const focused = document.activeElement?.closest?.(".pw-week .pw-day")?.dataset.date;
+            patch(current, next);
+            if (focused && !document.activeElement?.closest?.(".pw-day")) findDay(focused)?.focus({ preventScroll: true });
+            // Jour ouvert en grand : il suit aussi.
+            if (dialog.open) {
+              const day = findDay(slot.firstElementChild?.dataset.date);
+              if (day) fill(day);
+              else dialog.close();
             }
-          });
-        });
-        dialog.querySelector(".pw-zoom-close").addEventListener("click", () => dialog.close());
-        dialog.addEventListener("click", (event) => {
-          if (event.target === dialog) dialog.close();
-        });
+          } catch {
+            // Reseau ou serveur indisponible : nouvel essai au prochain passage.
+          } finally {
+            busy = false;
+          }
+        };
+        setInterval(refresh, 15000);
+        document.addEventListener("visibilitychange", refresh);
       })();
     </script>
   `;
