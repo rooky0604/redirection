@@ -142,7 +142,7 @@ Le meme site peut heberger l'espace d'autres streamers, chacun sur son propre do
 |---|---|
 | Liens et page publique, apparence, statistiques | Demandes de sites (`/admin/requests`) |
 | Planning public et code de liaison avec rooky-tv | Liste des espaces (`data/spaces.json`) |
-| Espace modo, tickets, groupes locaux de l'equipe | |
+| Espace modo (planning et suggestions ; les tickets sont sur rooky-tv) | |
 | Monitoring (webhooks, bots) | |
 | Administration (`/admin`) | |
 

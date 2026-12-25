@@ -33,9 +33,11 @@ const REDIRECTS_FILE = () => path.join(spaceDir(), "redirects.json");
 const SITE_CONFIG_FILE = () => path.join(spaceDir(), "site-config.json");
 const MONITORS_FILE = () => path.join(spaceDir(), "monitors.json");
 const PLANNING_DIR = () => path.join(spaceDir(), "planning");
-// Espace modo : modos deja connectes par « Acces modo » et groupes locaux de visibilite des tickets.
+// Anciens groupes locaux des tickets et dernieres visites, tenus ici avant que les tickets passent sur
+// rooky-tv (page /tickets) : gardes en copie, envoyes une fois a rooky-tv (sendModoGroups).
 const MODO_USERS_FILE = () => path.join(spaceDir(), "modo-users.json");
 const MODO_GROUPS_FILE = () => path.join(spaceDir(), "modo-groups.json");
+const MODO_GROUPS_SENT_FILE = () => path.join(spaceDir(), "modo-groups-sent.json");
 // Mon setup : texte colle depuis le script PowerShell (setup/Mon-Setup-Twitch.ps1), affiche sur /setup.
 const SETUP_FILE = () => path.join(spaceDir(), "setup.json");
 const SETUP_SCRIPT_FILE = path.join(ROOT_DIR, "setup", "Mon-Setup-Twitch.ps1");
@@ -249,7 +251,7 @@ const handleRequest = async (req, res) => {
         redirect(res, "/login");
         return;
       }
-      return renderDocumentation(res, who, who === "admin" ? (isPasswordSession(req) ? "/logout" : "/logout") : "/modo/logout");
+      return renderDocumentation(res, who, who === "admin" ? "/logout" : "/modo/logout");
     }
 
     // Espace modo : connexion par rooky-tv (bot relie), le mot de passe admin reste possible.
@@ -277,7 +279,6 @@ const handleRequest = async (req, res) => {
         redirect(res, "/login?error=" + encodeURIComponent("Connexion modo refusee ou expiree : reclique sur Acces modo."));
         return;
       }
-      rememberModoUser(claims);
       setCookie(res, "modo", signModoSession({ u: claims.u, n: claims.n, r: claims.r, a: claims.a === true, o: claims.o === true, st: claims.st === true, k: claims.k, c: doc.channel, e: Date.now() + MODO_SESSION_MS }), {
         httpOnly: true,
         secure: useSecureCookies,
@@ -293,10 +294,18 @@ const handleRequest = async (req, res) => {
       return;
     }
 
+    // Tickets, equipe et groupes locaux : sur rooky-tv. Les anciennes adresses y renvoient.
+    const oldTicket = /^\/modo\/tickets(?:\/(\d{1,12}))?$/.exec(pathname);
+    if (oldTicket || pathname === "/admin/tickets" || pathname === "/admin/equipe") {
+      const target = rookyTicketsUrl(readPlanning(planningSiteChannel()), oldTicket ? { ticket: oldTicket[1] || "" } : { vue: pathname === "/admin/equipe" ? "equipe" : "groupes" });
+      redirect(res, target || "/planning");
+      return;
+    }
+
     if (pathname === "/modo" || pathname.startsWith("/modo/")) {
       const doc = readPlanning(planningSiteChannel());
       const session = readModoSession(req, doc.channel);
-      const fullRights = { stream: "edit", montage: "edit", post: "edit", autre: "edit", tickets: "edit" };
+      const fullRights = { stream: "edit", montage: "edit", post: "edit", autre: "edit" };
       const viewer = session?.a === true
         ? { ...session, admin: true, k: fullRights }
         : isAuthenticated(req)
@@ -307,19 +316,7 @@ const handleRequest = async (req, res) => {
         return;
       }
       const flash = getFlashMessage(url);
-      // Proprietaire de rooky-tv : chaine des tickets choisie (cookie). rooky-tv verifie que c'est lui
-      // (id Discord) et ignore ce choix pour tous les autres.
-      if (viewer.admin && viewer.u) {
-        const asked = url.searchParams.get("chaine");
-        if (asked !== null) {
-          const value = /^[a-z0-9_]{1,25}$/.test(asked) ? asked : "";
-          setCookie(res, "modo_chaine", value, { httpOnly: true, secure: useSecureCookies, maxAge: value ? MODO_SESSION_MS / 1000 : 1 });
-          viewer.ticketChannel = value;
-        } else {
-          viewer.ticketChannel = parseCookies(req.headers.cookie || "").modo_chaine || "";
-        }
-      }
-      const overview = async () => filterModoLive(await modoApi(doc, viewer, "overview").catch((error) => ({ error: error.message })), viewer, doc);
+      const overview = () => modoApi(doc, viewer, "overview").catch((error) => ({ error: error.message }));
 
       if (pathname === "/modo" && method === "GET") {
         const live = await overview();
@@ -349,204 +346,6 @@ const handleRequest = async (req, res) => {
           redirect(res, `/modo?success=${encodeURIComponent(result.text || "Decision enregistree")}`);
         } catch (error) {
           redirect(res, `/modo?error=${encodeURIComponent(error.message)}`);
-        }
-        return;
-      }
-
-      if (pathname === "/modo/tickets" && method === "GET") {
-        const live = await overview();
-        if (live.rookyAdmin) live.channels = (await modoApi(doc, viewer, "tickets.meta").catch(() => ({}))).channels || null;
-        return renderModoTickets(res, doc, viewer, live, flash, url.searchParams.get("vue") || "");
-      }
-
-      // Ouvrir un ticket avec un membre : recherche dans les membres du serveur Discord (pseudo ou ID).
-      if (pathname === "/modo/tickets/membres" && method === "GET") {
-        try {
-          const { members } = await modoApi(doc, viewer, "ticket.members", { query: String(url.searchParams.get("q") || "").slice(0, 60) });
-          return sendJson(res, 200, { members: Array.isArray(members) ? members : [] });
-        } catch (error) {
-          return sendJson(res, 502, { error: error.message });
-        }
-      }
-      if (pathname === "/modo/tickets/ouvrir" && method === "POST") {
-        const form = Object.fromEntries((await parseFormParams(req)).entries());
-        const typed = String(form.membre || "").trim();
-        const reason = String(form.motif || "").trim().slice(0, 120);
-        try {
-          // Membre choisi dans la liste (« Pseudo — 1234… ») ou ID colle ; sinon recherche du pseudo.
-          const resolve = async (text) => {
-            const value = String(text || "").trim();
-            // ID Discord : le premier nombre de 15 a 25 chiffres (un ID Twitch en a moins).
-            const id = (/(\d{15,25})/.exec(value) || [])[1];
-            if (id) return id;
-            if (!value) return "";
-            const { members = [] } = await modoApi(doc, viewer, "ticket.members", { query: value });
-            const exact = members.filter((m) => [m.name, m.username].some((n) => String(n || "").toLowerCase() === value.toLowerCase()));
-            const pick = exact.length === 1 ? exact[0] : members.length === 1 ? members[0] : null;
-            if (!pick) {
-              throw new Error(members.length
-                ? `Plusieurs membres correspondent à « ${value} » : ${members.slice(0, 5).map((m) => `${m.name} (@${m.username})`).join(", ")}. Choisis-le dans la liste.`
-                : `Aucun membre du serveur ne correspond à « ${value} ».`);
-            }
-            return pick.id;
-          };
-          if (form.mode === "salon") {
-            // Ticket classique : salon sur le serveur Discord, un ou plusieurs membres.
-            const ids = String(form.userIds || "").split(",").filter((id) => /^\d{15,25}$/.test(id));
-            const extra = typed ? await resolve(typed) : "";
-            if (extra) ids.push(extra);
-            const unique = [...new Set(ids)].slice(0, 10);
-            if (!unique.length) throw new Error("Ajoute au moins un membre (pseudo Discord ou ID).");
-            await modoApi(doc, viewer, "ticket.open", { mode: "salon", userIds: unique, reason });
-            redirect(res, `/modo/tickets?success=${encodeURIComponent(`Salon de ticket créé sur Discord (${unique.length} membre${unique.length > 1 ? "s" : ""} mentionné${unique.length > 1 ? "s" : ""})`)}`);
-            return;
-          }
-          let userId = /^\d{15,25}$/.test(String(form.userId || "")) ? String(form.userId) : "";
-          if (!userId) {
-            if (!typed) throw new Error("Indique le membre (pseudo Discord ou ID).");
-            userId = await resolve(typed);
-          }
-          const opened = await modoApi(doc, viewer, "ticket.open", { userId, reason });
-          redirect(res, `/modo/tickets/${Number(opened.id)}?success=${encodeURIComponent("Ticket ouvert : le membre a reçu le MP du bot")}`);
-        } catch (error) {
-          redirect(res, `/modo/tickets?error=${encodeURIComponent(error.message)}`);
-        }
-        return;
-      }
-
-      // Etat en direct du ticket (toutes les 3 s depuis sa page) : le membre ecrit-il, nouveaux messages ;
-      // typing = le modo tape sa reponse (le membre le voit dans son MP).
-      const liveMatch = /^\/modo\/tickets\/(\d{1,12})\/live$/.exec(pathname);
-      if (liveMatch && method === "POST") {
-        let body = {};
-        try {
-          body = JSON.parse(await new Promise((resolve, reject) => {
-            let raw = "";
-            req.on("data", (chunk) => { raw += chunk; if (raw.length > 2000) req.destroy(); });
-            req.on("end", () => resolve(raw || "{}"));
-            req.on("error", reject);
-          }));
-        } catch {}
-        const ticketId = Number(liveMatch[1]);
-        try {
-          const state = await modoApi(doc, viewer, "ticket.live", { id: ticketId, typing: body.typing === true });
-          if (!canSeeTicket(viewer, state, { reason: state.reason }, doc)) return sendJson(res, 404, { error: "Ticket introuvable." });
-          logTicketLive(ticketId, `membre ${state.memberTyping ? "en train d'ecrire" : "n'ecrit pas"}`, state.memberTyping ? "typing" : "idle");
-          logTicketDiag(ticketId, state.diag);
-          if (body.typing === true) logTicketLive(ticketId, `${viewer.n || "modo"} tape une reponse (signal envoye au MP)`, `mod:${Math.floor(Date.now() / 30000)}`);
-          return sendJson(res, 200, {
-            memberTyping: !!state.memberTyping,
-            lastId: Number(state.lastId) || 0,
-            editAt: Number(state.editAt) || 0,
-            status: state.status,
-          });
-        } catch (error) {
-          logTicketLive(ticketId, `ERREUR suivi en direct : ${error.message}`, `err:${error.message}:${Math.floor(Date.now() / 60000)}`);
-          return sendJson(res, 502, { error: error.message });
-        }
-      }
-
-      const ticketMatch = /^\/modo\/tickets\/(\d{1,12})$/.exec(pathname);
-      if (ticketMatch && method === "GET") {
-        const id = Number(ticketMatch[1]);
-        const [live, fetched] = await Promise.all([
-          overview(),
-          modoApi(doc, viewer, "ticket.get", { id }).catch((error) => ({ error: error.message }))
-        ]);
-        // Categorie reservee a un groupe local dont la personne n'est pas membre : introuvable.
-        const data = fetched.ticket && !canSeeTicket(viewer, fetched, fetched.ticket, doc) ? { error: "Ticket introuvable." } : fetched;
-        if (live.rookyAdmin) live.channels = (await modoApi(doc, viewer, "tickets.meta").catch(() => ({}))).channels || null;
-        return renderModoTicket(res, doc, viewer, live, data, flash, url.searchParams.get("vue") || "");
-      }
-
-      if (ticketMatch && method === "POST") {
-        const id = Number(ticketMatch[1]);
-        const params = await parseFormParams(req);
-        const form = Object.fromEntries(params.entries());
-        const back = `/modo/tickets/${id}`;
-        // Action faite depuis un menu des creneaux : il se rouvre apres le rechargement.
-        const menuQ = form.menu === "reponses" || form.menu === "proposer" ? `menu=${form.menu}&` : "";
-        try {
-          // Meme regle de visibilite que l'affichage, avant toute action.
-          const current = await modoApi(doc, viewer, "ticket.get", { id });
-          if (!current.ticket || !canSeeTicket(viewer, current, current.ticket, doc)) throw new Error("Ticket introuvable.");
-          if (form.action === "category") {
-            const reason = String(form.reason || "").trim().slice(0, 120);
-            await modoApi(doc, viewer, "ticket.category", { id, reason });
-            const stillVisible = canSeeTicket(viewer, current, { ...current.ticket, reason }, doc);
-            redirect(res, `${stillVisible ? back : "/modo/tickets"}?success=${encodeURIComponent("Catégorie du ticket modifiée")}`);
-            return;
-          }
-          if (form.action === "propose") {
-            // Creneaux proposes a l'invite : streams coches de la semaine (+ fin), et/ou une autre date.
-            // Titres invites coches (avec leur zone) et streams au programme coches (« autre jeu »,
-            // sans titre invite). Un titre invite coche suffit a proposer son stream : la zone du
-            // stream couvre alors celles des titres coches.
-            const progMin = (t) => { const m = /^(\d{2}):(\d{2})$/.exec(String(t || "")); if (!m) return null; const v = Number(m[1]) * 60 + Number(m[2]); return v < 480 ? v + 1440 : v; };
-            const programKeys = params.getAll("stream");
-            const guestKeys = [...new Set([...params.keys()].filter((name) => /^gt_/.test(name)).map((name) => name.slice(3)))];
-            const streams = [...new Set([...guestKeys, ...programKeys])].map((key) => {
-              const titles = params.getAll(`gt_${key}`).map((tid) => ({ id: tid, from: params.get(`gtfrom_${key}_${tid}`) || "", to: params.get(`gtto_${key}_${tid}`) || "" }));
-              if (programKeys.includes(key) || !titles.length) {
-                return { key, start: params.get(`start_${key}`) || "", end: params.get(`end_${key}`) || "", titles };
-              }
-              const valid = titles.filter((t) => progMin(t.from) !== null && progMin(t.to) !== null);
-              const start = valid.reduce((a, t) => (a === "" || progMin(t.from) < progMin(a) ? t.from : a), "");
-              const end = valid.reduce((a, t) => (a === "" || progMin(t.to) > progMin(a) ? t.to : a), "");
-              return { key, start, end, titles };
-            });
-            const custom = form.custom_date && form.custom_time ? { date: form.custom_date, time: form.custom_time, end: form.custom_end || "" } : null;
-            await modoApi(doc, viewer, "ticket.propose", { id, streams, custom });
-            redirect(res, `${back}?${menuQ}success=${encodeURIComponent("Creneaux envoyes en MP a l'invite")}`);
-            return;
-          }
-          if (form.action === "offer_accept" || form.action === "offer_refuse" || form.action === "offer_counter") {
-            // Prepare la reponse (rien n'est envoye) ; re-cliquer le meme choix l'annule.
-            const decision = form.action === "offer_accept" ? "accept" : form.action === "offer_counter" ? "counter" : "refuse";
-            await modoApi(doc, viewer, "ticket.offer.decide", { id, decision, choiceId: form.choice_id || "", time: form.counter_time || "" });
-            redirect(res, `${back}?${menuQ}success=${encodeURIComponent("Choix note : envoie la reponse a l'invite quand tout est pret")}`);
-            return;
-          }
-          if (form.action === "export") {
-            await modoApi(doc, viewer, "ticket.export", { id });
-            redirect(res, `${back}?${menuQ}exported=1&success=${encodeURIComponent("Ticket exporte dans les logs tickets")}`);
-            return;
-          }
-          if (form.action === "transcript_send") {
-            await modoApi(doc, viewer, "ticket.transcript.send", { id });
-            redirect(res, `${back}?${menuQ}success=${encodeURIComponent("Transcript envoye au membre en MP")}`);
-            return;
-          }
-          if (form.action === "offer_open" || form.action === "offer_close") {
-            const open = form.action === "offer_open";
-            await modoApi(doc, viewer, "ticket.offer.open", { id, open });
-            redirect(res, `${back}?${menuQ}success=${encodeURIComponent(open ? "Creneaux ouverts : l'invite a recu les creneaux libres en MP" : "Creneaux fermes : l'invite ne peut plus en demander")}`);
-            return;
-          }
-          if (form.action === "offer_send") {
-            await modoApi(doc, viewer, "ticket.offer.send", { id });
-            redirect(res, `${back}?${menuQ}success=${encodeURIComponent("Reponse envoyee en un seul MP a l'invite (programme modifie pour les creneaux acceptes)")}`);
-            return;
-          }
-          if (form.action === "edit_message") {
-            await modoApi(doc, viewer, "ticket.message.edit", { id, messageId: Number(form.message_id) || 0, content: form.content });
-            redirect(res, `${back}?${menuQ}success=${encodeURIComponent("Message modifié")}`);
-            return;
-          }
-          if (form.action === "reply" || form.action === "note") {
-            const note = form.action === "note";
-            await modoApi(doc, viewer, "ticket.reply", { id, content: form.content, note, anonymous: !note && form.anonymous === "1" });
-            redirect(res, `${back}?${menuQ}success=${encodeURIComponent(note ? "Note staff ajoutee (le membre ne la voit pas)" : form.anonymous === "1" ? "Reponse anonyme envoyee en MP" : "Reponse envoyee en MP")}`);
-          } else if (form.action === "ban") {
-            // Ban tickets : inscrit au casier du membre par rooky-tv (meme source que les salons ticket).
-            await modoApi(doc, viewer, "ticket.ban", { id, reason: form.reason, duration: form.duration });
-            redirect(res, `${back}?${menuQ}success=${encodeURIComponent("Ban tickets inscrit au casier, ticket ferme")}`);
-          } else {
-            await modoApi(doc, viewer, "ticket.status", { id, status: form.action === "reopen" ? "open" : "closed" });
-            redirect(res, `${back}?${menuQ}success=${encodeURIComponent(form.action === "reopen" ? "Ticket rouvert" : "Ticket ferme")}`);
-          }
-        } catch (error) {
-          redirect(res, `${back}?${menuQ}error=${encodeURIComponent(error.message)}`);
         }
         return;
       }
@@ -1234,99 +1033,20 @@ const handleRequest = async (req, res) => {
       return;
     }
 
-    // Equipe : streamer + modos de la chaine (rooky-tv), leurs roles et leurs groupes locaux.
-    if (pathname === "/admin/equipe" && method === "GET") {
-      const doc = readPlanning(planningSiteChannel());
-      const access = await teamAccessLive(req, doc);
-      if (!access.canView) {
+    // Copie des anciens groupes locaux des tickets, a importer a la main sur rooky-tv si le site n'est
+    // plus relie (sinon ils y sont envoyes tout seuls).
+    if (pathname === "/admin/groupes-tickets.json" && method === "GET") {
+      if (!isAuthenticated(req)) {
         redirect(res, "/login");
         return;
       }
-      const team = await modoApi(doc, adminViewer(req, doc), "team.list").catch((error) => ({ error: error.message }));
-      const session = readModoSession(req, doc.channel);
-      const canEdit = access.canEdit || Boolean(session?.u && team.streamer?.id && String(team.streamer.id) === String(session.u));
-      return renderAdminTeam(res, doc, team, getFlashMessage(url), canEdit, isAuthenticated(req) ? "admin" : "streamer");
-    }
-
-    if (pathname === "/admin/equipe" && method === "POST") {
-      const access = await teamAccessLive(req, readPlanning(planningSiteChannel()));
-      if (!access.canEdit) {
-        redirect(res, access.canView ? "/admin/equipe?error=" + encodeURIComponent("Seul le streamer peut modifier ou supprimer les groupes locaux.") : "/login");
-        return;
-      }
-      const params = await parseFormParams(req);
-      const member = String(params.get("member") || "");
-      const back = (key, message) => redirect(res, `/admin/equipe?${key}=${encodeURIComponent(message)}#m-${member}`);
-      if (!/^\d{5,25}$/.test(member)) return back("error", "Membre invalide.");
-      const groups = readModoGroups();
-      if (params.get("action") === "add") {
-        const group = groups.find((g) => g.id === params.get("group"));
-        if (!group) return back("error", "Choisis un groupe.");
-        if (!group.members.includes(member)) group.members.push(member);
-        writeModoGroups(groups);
-        return back("success", `Ajoute au groupe « ${group.name} ».`);
-      }
-      if (params.get("action") === "remove") {
-        const group = groups.find((g) => g.id === params.get("group"));
-        if (!group) return back("error", "Groupe introuvable.");
-        group.members = group.members.filter((id) => id !== member);
-        writeModoGroups(groups);
-        return back("success", `Retire du groupe « ${group.name} ».`);
-      }
-      // Groupes coches pour ce membre (ajout de plusieurs d'un coup, retrait des decoches).
-      const chosen = new Set(params.getAll("group"));
-      for (const group of groups) {
-        const has = group.members.includes(member);
-        if (chosen.has(group.id) && !has) group.members.push(member);
-        if (!chosen.has(group.id) && has) group.members = group.members.filter((id) => id !== member);
-      }
-      writeModoGroups(groups);
-      return back("success", "Groupes locaux enregistres.");
-    }
-
-    // Tickets : groupes locaux (qui voit quelle categorie) et chaine des tickets pour les admins.
-    if (pathname === "/admin/tickets" && method === "GET") {
-      if (!teamAccess(req, readPlanning(planningSiteChannel())).canView) {
-        redirect(res, "/login");
-        return;
-      }
-      const doc = readPlanning(planningSiteChannel());
-      const viewer = adminViewer(req, doc);
-      const meta = await modoApi(doc, viewer, "tickets.meta").catch((error) => ({ error: error.message }));
-      return renderAdminTickets(res, doc, viewer, meta, getFlashMessage(url), (await teamAccessLive(req, doc)).canEdit, isAuthenticated(req) ? "admin" : "streamer");
-    }
-
-    if (pathname === "/admin/tickets" && method === "POST") {
-      const access = await teamAccessLive(req, readPlanning(planningSiteChannel()));
-      if (!access.canEdit) {
-        redirect(res, access.canView ? "/admin/tickets?error=" + encodeURIComponent("Seul le streamer peut modifier ou supprimer les groupes locaux.") : "/login");
-        return;
-      }
-      const params = await parseFormParams(req);
-      const action = params.get("action") || "";
-      const groups = readModoGroups();
-      const back = (key, message) => redirect(res, `/admin/tickets?${key}=${encodeURIComponent(message)}`);
-      if (action === "add") {
-        const name = String(params.get("name") || "").trim().slice(0, 40);
-        if (!name) return back("error", "Donne un nom au groupe.");
-        if (groups.length >= 30) return back("error", "30 groupes maximum.");
-        groups.push({ id: crypto.randomBytes(5).toString("hex"), name, reasons: [], members: [], roles: [], everyone: false });
-        writeModoGroups(groups);
-        return back("success", `Groupe « ${name} » cree : coche ses categories et ses membres.`);
-      }
-      const group = groups.find((g) => g.id === params.get("id"));
-      if (!group) return back("error", "Groupe introuvable.");
-      if (action === "delete") {
-        writeModoGroups(groups.filter((g) => g !== group));
-        return back("success", `Groupe « ${group.name} » supprime : ses categories redeviennent visibles par tous les modos.`);
-      }
-      group.name = String(params.get("name") || group.name).trim().slice(0, 40) || group.name;
-      group.reasons = [...new Set(params.getAll("reason").map((r) => String(r).slice(0, 120)))].slice(0, 50);
-      group.members = [...new Set(params.getAll("member").filter((id) => /^\d{5,25}$/.test(id)))].slice(0, 200);
-      group.roles = /^\d{5,25}$/.test(params.get("role") || "") ? [params.get("role")] : [];
-      group.everyone = params.get("everyone") === "1";
-      writeModoGroups(groups);
-      return back("success", `Groupe « ${group.name} » enregistre.`);
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Disposition": 'attachment; filename="groupes-tickets.json"',
+        "Cache-Control": "no-store"
+      });
+      res.end(JSON.stringify(readModoGroups(), null, 2));
+      return;
     }
 
     if (pathname === "/admin/planning" && method === "GET") {
@@ -1721,6 +1441,9 @@ async function startServer() {
 
   // 08:00 (Paris) : l'image est republiee en nouveau message (en bas du salon), une fois par jour.
   setInterval(() => forEachSpace(planningDailyRepost), 60 * 1000);
+  // Anciens groupes locaux des tickets : envoyes a rooky-tv au demarrage, reessaye jusqu'a reussite.
+  setTimeout(() => forEachSpace(sendModoGroups), 15 * 1000);
+  setInterval(() => forEachSpace(sendModoGroups), 10 * 60 * 1000);
 }
 
 // Republication quotidienne de l'image du programme a 08:00 (heure de Paris), sans mention. Une fois
@@ -2588,9 +2311,7 @@ function parseFormParams(req) {
 function getFlashMessage(url) {
   return {
     error: url.searchParams.get("error") || "",
-    success: url.searchParams.get("success") || "",
-    // Ticket tout juste exporte : propose d'envoyer le transcript au membre.
-    exported: url.searchParams.get("exported") === "1"
+    success: url.searchParams.get("success") || ""
   };
 }
 
@@ -3374,9 +3095,7 @@ function readPlanning(channel) {
     // Republication quotidienne de 08:00 : jour deja traite, dernier nouveau message.
     imageRepostDay: parsed.imageRepostDay || "",
     imageNewAt: parsed.imageNewAt || 0,
-    imageError: parsed.imageError || "",
-    // Droits des tickets recus de rooky-tv (null : pas encore recus, rooky-tv tranche seul).
-    ticketPerms: parsed.ticketPerms && Array.isArray(parsed.ticketPerms.ids) ? { ids: parsed.ticketPerms.ids.map(String), at: Number(parsed.ticketPerms.at) || 0 } : null
+    imageError: parsed.imageError || ""
   };
 }
 
@@ -3523,14 +3242,10 @@ async function handlePlanningSync(req, res) {
     return sendJson(res, 409, { error: `Ce site redirection est celui de #${channel}.` });
   }
   if (body.event === "hello") {
+    // Tout juste relie : les anciens groupes locaux partent des que l'adresse de rooky-tv est connue.
+    const space = currentSpace();
+    setTimeout(() => (space ? spaceContext.run(space, sendModoGroups) : sendModoGroups()), 30 * 1000).unref();
     return sendJson(res, 200, { ok: true, channel });
-  }
-  // Droits des tickets (qui peut ouvrir et traiter les tickets, regle Discord de rooky-tv) : envoyes
-  // par rooky-tv seulement quand ils changent ; le site garde la derniere liste recue.
-  if (body.event === "ticketPerms") {
-    const ids = Array.isArray(body.ids) ? body.ids.map(String).filter((id) => /^\d{5,25}$/.test(id)).slice(0, 2000) : [];
-    writePlanning({ ...doc, ticketPerms: { ids, at: Date.now() } });
-    return sendJson(res, 200, { ok: true, count: ids.length });
   }
   if (body.event !== "program") {
     return sendJson(res, 400, { error: "Evenement inconnu." });
@@ -4168,15 +3883,12 @@ function renderModoPlanning(res, doc, viewer, live = {}, flash = {}) {
     <style>
       ${MODO_CSS}
       .md { display: grid; gap: 10px; }
-      /* Bandeau d'une seule ligne fine : la place va au contenu (tickets, planning). */
+      /* Bandeau d'une seule ligne fine : la place va au planning. */
       .md-hero { background: rgba(22, 25, 34, 0.92); border: 1px solid var(--line); border-top: 0; border-radius: 0 0 10px 10px; padding: 3px 12px; display: flex; gap: 4px 10px; flex-wrap: wrap; align-items: baseline; }
       .md-hero h1 { margin: 0; font-size: 0.85rem; line-height: 1.3; }
       .md-hero p { margin: 0; color: var(--muted); font-size: 11px; }
       /* Bandeau colle tout en haut de la page (plus de marge au-dessus). */
       .app-main:has(> .md), main.shell:has(> .md) { margin-top: 0 !important; padding-top: 0 !important; }
-      /* Page Tickets : la zone colle aussi en bas (saisie et « Anonyme » tout en bas de l'ecran). */
-      .app-main:has(section.td), main.shell:has(section.td) { margin-bottom: 0 !important; padding-bottom: 0 !important; }
-      @media (min-width: 861px) { section.td { border-bottom: 0; border-bottom-right-radius: 0; } }
       .md { gap: 8px; }
       .md-week h2 { font-size: 1.05rem; margin: 6px 0 10px; color: var(--ink); }
       .md-week-dates { color: var(--muted); font-weight: 400; }
@@ -4207,7 +3919,6 @@ function renderModoPlanning(res, doc, viewer, live = {}, flash = {}) {
         <h1>Espace modo${doc.channel ? ` \u00b7 #${escapeHtml(doc.channel)}` : ""}</h1>
         <p>Connecte : ${escapeHtml(viewer.n || "")}${viewer.password ? " (mot de passe)" : viewer.admin ? " (admin, par Discord)" : viewer.r === "streamer" ? " (streamer)" : " (modo)"} \u00b7 visible seulement par l'equipe</p>
       </section>
-      ${modoNav("planning", live, rights)}
       ${renderMessages(flash)}
       ${live.error ? `<div class="message error">rooky-tv : ${escapeHtml(live.error)}</div>` : ""}
       ${forms}
@@ -4219,7 +3930,7 @@ function renderModoPlanning(res, doc, viewer, live = {}, flash = {}) {
     </main>
   `;
   res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-  res.end(renderPage("Espace modo", content, { wide: true, side: modoSide(viewer, live, rights, "modo") }));
+  res.end(renderPage("Espace modo", content, { wide: true, side: modoSide(viewer) }));
 }
 
 const MODO_ALL_KINDS = {
@@ -4233,8 +3944,8 @@ const MODO_ALL_KINDS = {
 // sessions : true = "view"). rooky-tv reverifie de toute facon chaque action.
 function modoRights(viewer, live) {
   const level = (v) => (v === true ? "view" : v === "view" || v === "edit" ? v : "none");
-  const source = live?.rights ? { ...live.rights.kinds, tickets: live.rights.tickets } : viewer.k || {};
-  return Object.fromEntries(["stream", "montage", "post", "autre", "tickets"].map((k) => [k, level(source[k])]));
+  const source = live?.rights?.kinds || viewer.k || {};
+  return Object.fromEntries(["stream", "montage", "post", "autre"].map((k) => [k, level(source[k])]));
 }
 
 function modoDateTime(value) {
@@ -4255,7 +3966,6 @@ async function modoApi(doc, viewer, action, extra = {}) {
     site: modoSiteId(doc.syncKey),
     ts: Date.now(),
     action,
-    ...(viewer.ticketChannel ? { ticketChannel: viewer.ticketChannel } : {}),
     user: viewer.admin ? { admin: true, ...(viewer.u ? { id: viewer.u } : {}), name: viewer.password ? "Admin du site" : viewer.n || "Admin" } : { id: viewer.u, name: viewer.n }
   });
   const signature = crypto.createHmac("sha256", doc.syncKey).update(body).digest("base64url");
@@ -4272,10 +3982,6 @@ async function modoApi(doc, viewer, action, extra = {}) {
 }
 
 const MODO_CSS = `
-  .md-nav { display: flex; gap: 8px; flex-wrap: wrap; }
-  .md-nav a { padding: 8px 14px; border-radius: 999px; border: 1px solid var(--line); color: var(--ink); text-decoration: none; font-weight: 600; }
-  .md-nav a.on { border-color: var(--accent); color: var(--accent); }
-  .md-count { background: #ff6b87; color: #fff; border-radius: 999px; padding: 0 7px; font-size: 12px; margin-left: 4px; }
   .md-forms { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
   .md-form { background: rgba(22, 25, 34, 0.9); border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px; display: grid; gap: 8px; align-content: start; }
   .md-form h2 { margin: 0; font-size: 1.05rem; }
@@ -4284,1104 +3990,34 @@ const MODO_CSS = `
   .md-form textarea { width: 100%; box-sizing: border-box; }
   .md-hint { margin: 0; font-size: 12px; color: var(--muted); }
   .md-sugg { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
-  /* Menu Reponses des creneaux : une ligne par creneau, etat colore a gauche, qui propose / tranche. */
-  .md-answer-h { margin: 4px 0 8px; font-size: 0.95rem; }
-  .md-answer-h:not(:first-child) { margin-top: 16px; }
-  .md-answers li.md-answer { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; flex-wrap: wrap; padding: 8px 10px; border-radius: 10px; background: rgba(255, 255, 255, 0.03); border-left: 3px solid var(--line); }
-  .md-answers li.md-answer > span:first-child { display: grid; gap: 2px; min-width: 0; flex: 1 1 260px; }
-  .md-answers li.md-answer small { color: var(--muted); }
-  .md-answers li.md-answer small strong { color: var(--ink); font-weight: 600; }
-  .md-answer-todo { border-left-color: #f5c542 !important; }
-  .md-answer-wait { border-left-color: #8ab4ff !important; }
-  .md-answer-ok { border-left-color: #2ecc71 !important; }
-  .md-answer-bad { border-left-color: #f0555f !important; }
-  .md-answer-side { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
-  .td-badge { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 5px; margin-left: 4px; border-radius: 999px; background: #f0555f; color: #fff; font-size: 11px; font-weight: 700; }
   .md-sugg li { display: flex; justify-content: space-between; gap: 8px; align-items: center; font-size: 13px; }
   .md-sugg li > span:first-child { display: grid; min-width: 0; overflow-wrap: anywhere; }
   .md-sugg small { color: var(--muted); }
   .md-decide { display: flex; gap: 6px; flex: 0 0 auto; }
-  .md-slot { display: flex; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
-  .md-slot input[type=checkbox] { width: 18px; height: 18px; flex: 0 0 auto; margin: 0; }
-  .md-slot > span:nth-child(2) { display: grid; flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
-  .md-slot small { color: var(--muted); }
-  .md-slot-end { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; }
-  /* Titre invite sous son stream : meme ligne (case + de … a …), decalee et teintee. */
-  .md-slot-guest { padding: 6px 10px; border-bottom: 0; border-left: 2px solid rgba(69, 224, 210, 0.45); background: rgba(69, 224, 210, 0.04); border-radius: 0 8px 8px 0; margin-top: 4px; }
-  .md-propose-h { margin: 4px 0 6px; font-size: 0.9rem; }
-  .md-slot-day { margin-bottom: 10px; }
-  .md-slot-dayhead { font-weight: 700; font-size: 13px; margin: 6px 0 2px; }
-  .md-slot-dayhead span { font-weight: 400; color: var(--muted); margin-left: 6px; }
-  .md-propose-more { margin: 12px 0 4px; border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; }
-  .md-propose-more > summary { cursor: pointer; font-weight: 600; font-size: 14px; }
-  .md-propose-more[open] > summary { margin-bottom: 6px; }
-  /* Creneaux proposes, affiches dans la conversation du ticket (meme mise en forme que les listes). */
-  .cm-card { margin: 10px auto; max-width: 560px; border: 1px solid rgba(69, 224, 210, 0.35); background: rgba(69, 224, 210, 0.05); border-radius: 12px; padding: 10px 14px; font-size: 13px; }
-  .cm-card-head { font-weight: 700; margin-bottom: 6px; }
-  .cm-card ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-  .cm-card li strong { display: block; }
-  .cm-card li small { color: var(--muted); }
-  .cm-card-foot { margin-top: 8px; color: var(--muted); font-size: 12px; }
-  .cm-card time { color: var(--muted); font-size: 11px; margin-left: 6px; font-weight: 400; }
-  .md-slot-guest strong { font-size: 13px; }
   .md-decide button { padding: 6px 10px; font-size: 13px; }
-  .md-decide button.on { outline: 2px solid #f5c542; outline-offset: 1px; }
-  .md-decide select { padding: 5px 8px; font-size: 13px; }
-  .md-offer-row { flex-wrap: wrap; }
-  .md-offer-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .md-tag { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); white-space: nowrap; }
   .md-tag.bad { background: rgba(240, 85, 95, 0.18); color: var(--danger); }
   .md-tag.ok { background: rgba(69, 224, 210, 0.15); color: #45e0d2; }
-  .mt-list { display: grid; gap: 8px; }
-  .mt-row { display: flex; justify-content: space-between; gap: 10px; align-items: center; background: rgba(22, 25, 34, 0.9); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; color: var(--ink); text-decoration: none; }
-  .mt-row.unread { border-color: #ff6b87; }
-  .mt-row.closed { opacity: 0.6; }
-  .mt-row > span:first-child { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
-  .mt-row small { color: var(--muted); }
-  .mt-chat { display: grid; gap: 10px; }
-  .mt-msg { max-width: 80%; padding: 10px 14px; border-radius: 14px; background: rgba(22, 25, 34, 0.95); border: 1px solid var(--line); overflow-wrap: anywhere; white-space: pre-wrap; }
-  .mt-msg.out { justify-self: end; background: rgba(69, 224, 210, 0.12); border-color: rgba(69, 224, 210, 0.35); }
-  .mt-msg.system { justify-self: center; background: transparent; border-style: dashed; color: var(--muted); font-size: 13px; }
-  .mt-msg small { display: block; color: var(--muted); font-size: 11px; margin-top: 4px; white-space: normal; }
-  .mt-msg img { max-width: 100%; max-height: 260px; border-radius: 8px; margin-top: 6px; display: block; }
-  .mt-reply { display: grid; gap: 8px; }
-  .mt-reply textarea { width: 100%; box-sizing: border-box; }
-  .mt-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-  @media (max-width: 640px) { .mt-msg { max-width: 100%; } }
 `;
 
 // Menu lateral de l'espace modo selon la personne connectee.
-function modoSide(viewer, live, rights, active) {
-  const tickets = Array.isArray(live?.tickets) ? live.tickets : [];
+function modoSide(viewer) {
   return {
     who: viewer.admin ? "admin" : viewer.r === "streamer" ? "streamer" : "modo",
-    active,
-    unread: tickets.filter((t) => t.status === "open" && t.unread).length,
-    canTickets: rights.tickets === "view" || rights.tickets === "edit",
+    active: "modo",
     logout: viewer.admin || viewer.password ? "/logout" : "/modo/logout"
   };
 }
 
-function modoNav(active, live, rights) {
-  const tickets = Array.isArray(live?.tickets) ? live.tickets : [];
-  const unread = tickets.filter((t) => t.status === "open" && t.unread).length;
-  const canTickets = rights.tickets === "view" || rights.tickets === "edit";
-  return "";
-  // eslint-disable-next-line no-unreachable
-  return `<nav class="md-nav">
-    <a href="/modo" class="${active === "planning" ? "on" : ""}">\ud83d\udcc5 Planning</a>
-    ${canTickets ? `<a href="/modo/tickets" class="${active === "tickets" ? "on" : ""}">\ud83c\udfab Tickets${unread ? `<span class="md-count">${unread}</span>` : ""}</a>` : ""}
-  </nav>`;
+/* ------------------------- Tickets : deplaces sur rooky-tv ------------------------- */
+
+/** Page Tickets de rooky-tv ({ ticket, vue } facultatifs), "" si le site n'est pas encore relie. */
+function rookyTicketsUrl(doc, params = {}) {
+  if (!doc.program?.modoUrl) return "";
+  const target = new URL("/tickets", doc.program.modoUrl);
+  for (const [key, value] of Object.entries(params)) if (value) target.searchParams.set(key, value);
+  return target.toString();
 }
-
-function modoShell(doc, viewer, inner) {
-  return `
-    <style>
-      ${MODO_CSS}
-      .md { display: grid; gap: 10px; }
-      /* Bandeau d'une seule ligne fine : la place va au contenu (tickets, planning). */
-      .md-hero { background: rgba(22, 25, 34, 0.92); border: 1px solid var(--line); border-top: 0; border-radius: 0 0 10px 10px; padding: 3px 12px; display: flex; gap: 4px 10px; flex-wrap: wrap; align-items: baseline; }
-      .md-hero h1 { margin: 0; font-size: 0.85rem; line-height: 1.3; }
-      .md-hero p { margin: 0; color: var(--muted); font-size: 11px; }
-      /* Bandeau colle tout en haut de la page (plus de marge au-dessus). */
-      .app-main:has(> .md), main.shell:has(> .md) { margin-top: 0 !important; padding-top: 0 !important; }
-      /* Page Tickets : la zone colle aussi en bas (saisie et « Anonyme » tout en bas de l'ecran). */
-      .app-main:has(section.td), main.shell:has(section.td) { margin-bottom: 0 !important; padding-bottom: 0 !important; }
-      @media (min-width: 861px) { section.td { border-bottom: 0; border-bottom-right-radius: 0; } }
-      .md { gap: 8px; }
-      .md-empty { margin: 0; color: var(--muted); font-size: 13px; font-style: italic; }
-    </style>
-    <main class="md">
-      <section class="md-hero">
-        <h1>Espace modo${doc.channel ? ` \u00b7 #${escapeHtml(doc.channel)}` : ""}</h1>
-        <p>Connecte : ${escapeHtml(viewer.n || "")}${viewer.password ? " (mot de passe)" : viewer.admin ? " (admin, par Discord)" : viewer.r === "streamer" ? " (streamer)" : " (modo)"}</p>
-      </section>
-      ${inner}
-    </main>`;
-}
-
-function renderModoTickets(res, doc, viewer, live, flash, tab = "") {
-  return renderTicketDesk(res, doc, viewer, live, null, flash, tab);
-}
-
-// Creneaux proposes a l'invite (rooky-tv src/siteTickets.js) : etat, choix a valider, et formulaire
-// de proposition (streams des 7 prochains jours + autre date) pour le streamer et les admins.
-// Creneaux d'un ticket, en deux menus separes (rooky-tv src/siteTickets.js fournit les donnees) :
-// - « Proposer des creneaux » : ouvrir / fermer, creneaux envoyes a l'invite, formulaire ;
-// - « Reponses » : une seule liste, chaque creneau avec son etat (a valider, en attente de l'invite,
-//   accepte, refuse), qui l'a propose et qui a tranche.
-function renderSlotMenus(doc, ticket, canDecide, freshGuest = null) {
-  const offer = ticket.offer;
-  const slotsClosed = !offer || offer.closed !== false;
-  const owner = ticket.owner || "Invite";
-  const dayOf = (date) => `${planningDayParts(date).name} ${planningDayParts(date).short}`;
-
-  /* ------------------------------ Reponses ------------------------------ */
-  const pending = offer
-    ? (Array.isArray(offer.pending) ? offer.pending : offer.status === "chosen" && offer.choice ? [{ id: "", ...offer.choice }] : [])
-    : [];
-  const counters = Array.isArray(offer?.counters) ? offer.counters : [];
-  const decisions = Array.isArray(offer?.decisions) ? offer.decisions : [];
-  const stagedCount = pending.filter((item) => item.staged).length;
-  const stagedTag = (item) => item.staged === "accept"
-    ? `<span class="md-tag ok">✅ sera validee</span>`
-    : item.staged === "refuse"
-      ? `<span class="md-tag bad">❌ sera refusee</span>`
-      : item.staged === "counter"
-        ? `<span class="md-tag">🕒 autre heure : ${escapeHtml(planningHour(item.counterTime))}</span>`
-        : "";
-  const who = (label, name) => `<small>${label} <strong>${escapeHtml(name || "?")}</strong></small>`;
-  const row = (status, body, side = "") => `<li class="md-answer md-answer-${status}"><span>${body}</span>${side}</li>`;
-  const pendingRows = pending.map((item) => row("todo",
-    `<strong>${escapeHtml(item.text)}</strong>${item.early ? ` <span class="md-tag">avant le debut</span>` : ""} ${stagedTag(item)}${who("Propose par", item.proposedBy || owner)}`,
-    `<span class="md-answer-side"><span class="md-tag bad">A valider</span>${
-      canDecide
-        ? `<span class="md-offer-actions">
-            <form method="post" class="md-decide"><input type="hidden" name="menu" value="reponses" /><input type="hidden" name="choice_id" value="${escapeHtml(item.id || "")}" /><button type="submit" name="action" value="offer_accept"${item.staged === "accept" ? ` class="on"` : ""}>Valider</button><button type="submit" name="action" value="offer_refuse" class="secondary${item.staged === "refuse" ? " on" : ""}">Refuser</button></form>
-            ${(item.times || []).filter((time) => time !== item.time).length ? `<form method="post" class="md-decide"><input type="hidden" name="menu" value="reponses" /><input type="hidden" name="choice_id" value="${escapeHtml(item.id || "")}" /><select name="counter_time" aria-label="Autre heure">${(item.times || []).filter((time) => time !== item.time).map((time) => `<option value="${escapeHtml(time)}"${item.counterTime === time ? " selected" : ""}>${escapeHtml(planningHour(time))}</option>`).join("")}</select><button type="submit" name="action" value="offer_counter" class="secondary${item.staged === "counter" ? " on" : ""}">Autre heure</button></form>` : ""}
-          </span>`
-        : ""
-    }</span>`)).join("");
-  const counterRows = counters.map((item) => row("wait",
-    `<strong>🕒 ${escapeHtml(item.text)}</strong>${item.originalText ? `<small>Demande initiale : ${escapeHtml(item.originalText)}</small>` : ""}${who("Propose par", item.proposedBy || "L'equipe")}`,
-    `<span class="md-answer-side"><span class="md-tag">En attente de ${escapeHtml(owner)}</span></span>`)).join("");
-  const decisionRows = decisions.slice().reverse().map((item) => row(item.status === "accepted" ? "ok" : "bad",
-    `<strong>${escapeHtml(item.text)}</strong>${who("Propose par", item.proposedBy || "?")}${item.decidedBy ? who(item.status === "accepted" ? "Accepte par" : "Refuse par", item.decidedBy) : ""}${item.decidedAt ? `<small>${escapeHtml(modoDateTime(item.decidedAt))}</small>` : ""}`,
-    `<span class="md-answer-side"><span class="md-tag${item.status === "accepted" ? " ok" : " bad"}">${item.status === "accepted" ? "Acceptee" : "Refusee"}</span></span>`)).join("");
-  const group = (title, rows) => (rows ? `<h3 class="md-answer-h">${title}</h3><ul class="md-sugg md-answers">${rows}</ul>` : "");
-  const answers = pendingRows || counterRows || decisionRows
-    ? `<section class="md-form">
-        ${group(`⏳ A valider${pending.length ? ` (${pending.length})` : ""}`, pendingRows)}
-        ${canDecide && pending.length
-          ? `<form method="post" class="mt-actions"><input type="hidden" name="menu" value="reponses" /><button type="submit" name="action" value="offer_send"${stagedCount ? "" : " disabled"}>Envoyer la reponse a ${escapeHtml(owner)}${stagedCount ? ` (${stagedCount})` : ""}</button></form>
-             <p class="md-hint">Valide, refuse ou propose une autre heure (re-cliquer annule), puis envoie : un seul MP part a l'invite.</p>`
-          : ""}
-        ${group(`🕒 En attente de ${escapeHtml(owner)}${counters.length ? ` (${counters.length})` : ""}`, counterRows)}
-        ${group(`📜 Historique${decisions.length ? ` (${decisions.length})` : ""}`, decisionRows)}
-      </section>`
-    : `<p class="md-empty">Aucune reponse pour l'instant : les demandes de ${escapeHtml(owner)} apparaitront ici.</p>`;
-
-  /* -------------------------- Proposer des creneaux -------------------------- */
-  const openCloseForm = canDecide && ticket.status === "open"
-    ? `<form method="post" class="md-slots-toggle"><input type="hidden" name="menu" value="proposer" />${slotsClosed
-        ? `<span class="md-tag bad">🔒 Creneaux fermes</span><button type="submit" name="action" value="offer_open">🔓 Ouvrir les creneaux</button>`
-        : `<span class="md-tag ok">🔓 Creneaux ouverts</span><button type="submit" name="action" value="offer_close" class="secondary">🔒 Fermer les creneaux</button>`}</form>`
-    : "";
-  const current = (offer?.streams || []).length
-    ? `<section class="md-form"><h3 class="md-answer-h">📤 Creneaux envoyes a ${escapeHtml(owner)}</h3><ul class="md-sugg">${offer.streams
-        .map((st) => `<li><span><strong>${escapeHtml(dayOf(st.date))} · ${escapeHtml(planningHour(st.from || st.start))} → ${escapeHtml(planningHour(st.to || st.end))}</strong>${st.titles.length ? `<small>${st.titles.map(escapeHtml).join(" · ")}</small>` : `<small>${st.custom ? "Autre date" : "Programme libre"}</small>`}</span></li>`)
-        .join("")}</ul></section>`
-    : "";
-  let form = "";
-  if (canDecide && ticket.status === "open") {
-    const today = planningToday();
-    const last = planningAddDays(today, 6);
-    // Titres invites lus a l'instant par rooky-tv (ticket.get) quand il les fournit : zone a jour
-    // meme si la derniere synchro du programme est plus ancienne.
-    const streams = planningTidyStreams(doc.program?.modo?.streams || [], today)
-      .filter((st) => st.key && st.date >= today && st.date <= last && !st.cancelled)
-      .map((st) => (freshGuest && Array.isArray(freshGuest[st.key])
-        ? { ...st, guestTitles: freshGuest[st.key].filter((t) => t && t.id && t.label).map((t) => ({ id: String(t.id), label: String(t.label), from: /^\d{2}:\d{2}$/.test(String(t.from || "")) ? t.from : "", to: /^\d{2}:\d{2}$/.test(String(t.to || "")) ? t.to : "" })) }
-        : st));
-    const endOf = (st) => {
-      const [h, m] = String(st.time || "21:00").split(":").map(Number);
-      const total = (h * 60 + m + (Number(st.duration) || 360)) % 1440;
-      return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
-    };
-    // 1. Titres invites d'abord, par jour : une ligne (case + zone de … a …) par titre.
-    // 2. « Proposer un autre jeu » (a derouler) : les streams au programme, sans titre invite
-    //    (l'invite choisit seulement son heure), et une autre date.
-    const guestDays = streams.filter((st) => (st.guestTitles || []).length);
-    const guestBlock = guestDays.length
-      ? guestDays
-          .map((st) => `<div class="md-slot-day">
-              <div class="md-slot-dayhead">${escapeHtml(dayOf(st.date))} <span>stream a ${escapeHtml(planningHour(st.time))}</span></div>
-              ${st.guestTitles
-                .map((t) => `<label class="md-slot md-slot-guest"><input type="checkbox" name="gt_${escapeHtml(st.key)}" value="${escapeHtml(t.id)}" />
-                  <span><strong>🤝 ${escapeHtml(t.label)}</strong>${t.from && t.to ? `<small>Zone du programme : ${escapeHtml(planningHour(t.from))} → ${escapeHtml(planningHour(t.to))}</small>` : ""}</span>
-                  <span class="md-slot-end">de <input type="time" name="gtfrom_${escapeHtml(st.key)}_${escapeHtml(t.id)}" value="${escapeHtml(t.from || st.time || "21:00")}" aria-label="Début de la zone" /> à <input type="time" name="gtto_${escapeHtml(st.key)}_${escapeHtml(t.id)}" value="${escapeHtml(t.to || endOf(st))}" aria-label="Fin de la zone" /></span></label>`)
-                .join("")}
-            </div>`)
-          .join("")
-      : `<p class="md-empty">Aucun titre invite ouvert cette semaine (rooky-tv, Programme : « Ouvrir aux invites »).</p>`;
-    const programBlock = streams.length
-      ? streams
-          .map((st) => `<label class="md-slot"><input type="checkbox" name="stream" value="${escapeHtml(st.key)}" />
-              <span><strong>${escapeHtml(dayOf(st.date))} · ${escapeHtml(planningHour(st.time))}</strong>
-              <small>${(st.items || []).filter((it) => it.status !== "planning").map((it) => escapeHtml(it.subject)).join(" · ") || "Programme libre"}</small></span>
-              <span class="md-slot-end">de <input type="time" name="start_${escapeHtml(st.key)}" value="${escapeHtml(st.time || "21:00")}" aria-label="Début du créneau" /> à <input type="time" name="end_${escapeHtml(st.key)}" value="${endOf(st)}" aria-label="Fin du créneau" /></span></label>`)
-          .join("")
-      : `<p class="md-empty">Aucun stream au planning dans les 7 prochains jours.</p>`;
-    form = `
-      <section class="md-form">
-        <h3 class="md-answer-h">➕ ${offer?.streams?.length ? "Proposer d'autres creneaux" : "Proposer des creneaux"}</h3>
-        <form method="post" class="mt-reply md-propose">
-          <input type="hidden" name="menu" value="proposer" />
-          <h4 class="md-propose-h">🤝 Titres invites</h4>
-          ${guestBlock}
-          <details class="md-propose-more">
-            <summary>🎮 Proposer un autre jeu (streams au programme)</summary>
-            <p class="md-hint">L'invite choisit seulement son heure dans le creneau, sans titre invite.</p>
-            ${programBlock}
-            <div class="md-form-row"><span class="md-hint" style="flex:0 0 100%;">Autre date (optionnel) :</span>
-              <input type="date" name="custom_date" min="${today}" />
-              <input type="time" name="custom_time" aria-label="Debut" />
-              <input type="time" name="custom_end" aria-label="Fin" />
-            </div>
-          </details>
-          <p class="md-hint">Coche ce que tu proposes et ajuste la zone (de … a …) : l'invite ne peut se placer qu'a l'interieur. Ses demandes arrivent dans le menu Reponses.</p>
-          <div class="mt-actions"><button type="submit" name="action" value="propose">Envoyer les creneaux en MP</button></div>
-        </form>
-      </section>`;
-  }
-  // Les creneaux deja envoyes s'affichent dans la conversation du ticket (carte), pas ici.
-  void current;
-  const propose = openCloseForm + form || `<p class="md-empty">Aucun creneau propose pour ce ticket.</p>`;
-  return { propose, answers, todo: pending.length };
-}
-
-function renderModoTicket(res, doc, viewer, live, data, flash, tab = "") {
-  return renderTicketDesk(res, doc, viewer, live, data || {}, flash, tab);
-}
-
-const TICKET_DESK_CSS = `
-  .app-main { margin-left: 0; }
-  .td { display: grid; grid-template-columns: var(--td-list, 330px) minmax(0, 1fr); min-height: 70vh; height: calc(100vh - 68px); height: calc(100dvh - 68px); border: 1px solid var(--line); border-left: 0; border-radius: 0 18px 18px 0; overflow: hidden; background: rgba(14, 16, 23, 0.92); }
-  .td-list { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; position: relative; }
-  /* Poignee pour elargir / reduire la liste a la souris (largeur gardee par personne). */
-  .td-resize { position: absolute; top: 0; right: -4px; width: 8px; height: 100%; cursor: col-resize; z-index: 5; touch-action: none; }
-  .td-resize::after { content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px; background: transparent; transition: background 0.15s; }
-  .td-resize:hover::after, .td.resizing .td-resize::after { background: rgba(69, 224, 210, 0.7); }
-  .td.resizing { user-select: none; cursor: col-resize; }
-  @media (max-width: 860px) { .td-resize { display: none; } }
-  .td-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin: 12px; padding: 4px; border-radius: 10px; background: rgba(255, 255, 255, 0.04); }
-  .td-tabs a { text-align: center; padding: 8px; border-radius: 8px; color: var(--muted); text-decoration: none; font-weight: 600; font-size: 14px; }
-  .td-tabs a.on { background: rgba(124, 92, 255, 0.22); color: var(--ink); }
-  .td-scroll { overflow-y: auto; min-height: 0; flex: 1; padding-bottom: 10px; }
-  .td-chan { margin: 12px 12px 0; }
-  .td-chan select { width: 100%; }
-  .td-group { margin: 10px 14px 4px; font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); display: flex; gap: 6px; align-items: center; }
-  .td-group b { color: var(--ink); }
-  .td-item { display: flex; gap: 10px; align-items: center; padding: 9px 14px; margin: 2px 8px; border-radius: 10px; border-left: 3px solid transparent; color: var(--ink); text-decoration: none; }
-  .td-item:hover { background: rgba(255, 255, 255, 0.04); }
-  .td-item.on { background: rgba(124, 92, 255, 0.14); border-left-color: #f5c542; }
-  .td-avatar { width: 34px; height: 34px; border-radius: 50%; flex: 0 0 auto; display: grid; place-items: center; font-weight: 700; font-size: 14px; background: rgba(124, 92, 255, 0.3); color: #fff; object-fit: cover; }
-  .td-avatar-wrap { width: 34px; height: 34px; flex: 0 0 auto; position: relative; display: inline-grid; }
-  .cm-chat { display: grid; gap: 2px; }
-  .cm-day { display: flex; align-items: center; gap: 12px; margin: 14px 0 8px; color: var(--muted); font-size: 12px; font-weight: 600; }
-  .cm-day::before, .cm-day::after { content: ""; flex: 1; height: 1px; background: var(--line); }
-  .cm-sys { text-align: center; color: var(--muted); font-size: 12px; margin: 6px 0; white-space: pre-line; line-height: 1.5; }
-  .cm-row { display: flex; gap: 12px; padding: 6px 8px; border-radius: 8px; margin-top: 10px; }
-  .cm-row.grouped { margin-top: 0; padding-top: 1px; padding-bottom: 1px; }
-  .cm-row:hover { background: rgba(255, 255, 255, 0.025); }
-  .cm-row.note { background: rgba(245, 197, 66, 0.07); border-left: 3px solid rgba(245, 197, 66, 0.6); }
-  .cm-av { width: 40px; height: 40px; border-radius: 50%; flex: 0 0 auto; object-fit: cover; display: grid; place-items: center; font-weight: 700; background: rgba(124, 92, 255, 0.3); color: #fff; }
-  .cm-gutter { width: 40px; flex: 0 0 auto; font-size: 10px; color: transparent; text-align: right; padding-top: 3px; }
-  .cm-row.grouped:hover .cm-gutter { color: var(--muted); }
-  .cm-main { min-width: 0; flex: 1; }
-  .cm-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
-  .cm-head strong { font-size: 15px; }
-  .cm-head strong.staff { color: #8ab4ff; }
-  .cm-head time { font-size: 12px; color: var(--muted); }
-  .cm-badge { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px; background: rgba(255, 255, 255, 0.08); color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
-  .cm-badge.staff { background: rgba(124, 92, 255, 0.25); color: #c9bcff; }
-  .cm-badge.note { background: rgba(245, 197, 66, 0.18); color: #f5c542; }
-  .cm-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; font-size: 15px; }
-  .cm-edited { font-size: 11px; color: var(--muted); margin-left: 4px; white-space: nowrap; }
-  .cm-row { position: relative; }
-  .cm-edit-open { position: absolute; top: 4px; right: 6px; min-width: 0; padding: 2px 8px; font-size: 12px; opacity: 0; background: rgb(22, 25, 34); border: 1px solid var(--line); color: var(--ink); border-radius: 8px; cursor: pointer; }
-  .cm-row:hover .cm-edit-open, .cm-edit-open:focus-visible { opacity: 1; }
-  @media (hover: none) { .cm-edit-open { opacity: 0.8; } }
-  .cm-edit { display: grid; gap: 6px; margin-top: 4px; }
-  .cm-edit[hidden] { display: none; }
-  .cm-edit textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 60px; background: rgba(255, 255, 255, 0.04); color: var(--ink); border: 1px solid rgba(124, 92, 255, 0.7); border-radius: 10px; padding: 8px 10px; font: inherit; }
-  .cm-edit-row { display: flex; gap: 6px; justify-content: flex-end; align-items: center; flex-wrap: wrap; }
-  .cm-edit-row small { margin-right: auto; color: var(--muted); }
-  .cm-img { max-width: min(100%, 420px); max-height: 300px; border-radius: 8px; margin-top: 6px; display: block; }
-  .cm-anon { display: flex; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); white-space: nowrap; cursor: pointer; }
-  .cm-anon input { width: 16px; height: 16px; margin: 0; }
-  .cm-anon small { opacity: .8; }
-  .cm-actions { display: flex; gap: 8px; }
-  .td-typing { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--muted); padding: 6px 18px 8px; }
-  .td-typing[hidden] { display: none; }
-  .td-dots { display: inline-flex; gap: 3px; }
-  .td-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: td-blink 1.2s infinite ease-in-out; }
-  .td-dots i:nth-child(2) { animation-delay: .2s; }
-  .td-dots i:nth-child(3) { animation-delay: .4s; }
-  @keyframes td-blink { 0%, 80%, 100% { opacity: .25; transform: translateY(0); } 40% { opacity: 1; transform: translateY(-2px); } }
-  .td-new { margin: 0 18px 8px; padding: 8px 12px; border-radius: 10px; border: 1px solid rgba(245, 197, 66, 0.5); background: rgba(245, 197, 66, 0.1); color: #f5c542; font-size: 13px; cursor: pointer; text-align: left; }
-  .td-new[hidden] { display: none; }
-  .td-livewarn { margin: 0 18px 8px; font-size: 12px; color: #ff8a92; }
-  .td-toast { margin: 0 18px 8px; }
-  .td-toast[hidden] { display: none; }
-  .td-toast .message { margin: 0; padding: 8px 12px; font-size: 13px; }
-  .td-livewarn[hidden] { display: none; }
-  .td-item-main { min-width: 0; flex: 1; display: grid; gap: 2px; }
-  .td-item-top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
-  .td-name { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .td-item.unread .td-name { font-weight: 700; }
-  .td-id { font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; flex: 0 0 auto; }
-  .td-sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; gap: 6px; align-items: center; }
-  .td-sub-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .td-presence { margin-left: auto; flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; }
-  .td-presence.online { color: #23a55a; }
-  .td-presence.idle { color: #f0b232; }
-  .td-presence.dnd { color: #f23f43; }
-  .td-presence.offline { color: #80848e; }
-  .td-presence i { flex: 0 0 auto; width: 9px; height: 9px; border-radius: 50%; display: block; position: relative; box-sizing: border-box; }
-  .td-presence.online i { background: #23a55a; }
-  .td-presence.idle i { background: #f0b232; overflow: hidden; }
-  .td-presence.idle i::after { content: ""; position: absolute; width: 8px; height: 8px; border-radius: 50%; background: rgb(22, 25, 34); left: -2px; top: -3px; }
-  .td-presence.dnd i { background: #f23f43; }
-  .td-presence.dnd i::after { content: ""; position: absolute; width: 5px; height: 2px; border-radius: 2px; background: #fff; left: 2px; top: 3.5px; }
-  .td-presence.offline i { border: 2px solid #80848e; background: transparent; }
-  .td-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; background: #57f287; }
-  .td-dot.new { background: #f5c542; }
-  .td-dot.off { background: #6b7280; }
-  .td-none { margin: 14px; color: var(--muted); font-size: 13px; }
-  .td-pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
-  .td-empty { flex: 1; display: grid; place-content: center; justify-items: center; gap: 6px; text-align: center; color: var(--muted); padding: 20px; }
-  .td-empty-icon { width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; background: rgba(255, 255, 255, 0.06); font-size: 20px; }
-  .td-empty strong { color: var(--ink); }
-  .td-head { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 14px 18px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
-  .td-head-main { display: flex; gap: 12px; align-items: center; min-width: 0; }
-  .td-head h2 { margin: 0; font-size: 1.05rem; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .td-head p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
-  .td-head form { display: flex; gap: 6px; }
-  .td-head-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .td-head-actions select { max-width: 220px; }
-  .td-body { flex: 1; overflow-y: auto; min-height: 0; padding: 14px 18px; display: grid; gap: 12px; align-content: start; }
-  .td-compose { border-top: 1px solid var(--line); padding: 12px 18px; display: grid; gap: 8px; }
-  .td-compose textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 64px; background: rgba(255, 255, 255, 0.04); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; font: inherit; }
-  .td-compose textarea:focus { outline: none; border-color: rgba(124, 92, 255, 0.7); }
-  .td-body details.md-form > summary { cursor: pointer; font-weight: 600; }
-  .td-compose-row { display: flex; gap: 8px; justify-content: space-between; align-items: center; flex-wrap: wrap; }
-  .td-compose-row .cm-actions { flex-wrap: wrap; justify-content: flex-end; }
-  .td-compose { flex: 0 0 auto; padding: 8px 14px 10px; gap: 6px; }
-  .td-compose textarea { max-height: 30vh; }
-  .td-calendar { width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow-y: auto; box-sizing: border-box; color: var(--ink); background: rgb(22, 25, 34); border: 1px solid var(--line); border-radius: 18px; padding: 18px; }
-  .td-members { display: grid; gap: 6px; max-height: 280px; overflow-y: auto; }
-  .td-members:empty { display: none; }
-  .td-member { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; padding: 8px 10px; border-radius: 12px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.04); color: var(--ink); cursor: pointer; }
-  .td-member:hover { border-color: rgba(69, 224, 210, 0.6); }
-  .td-member.picked { border-color: #45e0d2; background: rgba(69, 224, 210, 0.08); }
-  .td-member img, .td-member-noimg { flex: none; width: 36px; height: 36px; border-radius: 50%; background: rgba(255, 255, 255, 0.1); object-fit: cover; }
-  .td-member-text { display: grid; gap: 2px; min-width: 0; flex: 1; }
-  .td-member-line { display: block; font-size: 0.92rem; overflow-wrap: anywhere; }
-  .td-member-line b { color: #8ea2ff; }
-  .td-member-line b.tw { color: #b58cff; }
-  .td-member-line i { opacity: 0.6; }
-  .td-member-x { flex: none; opacity: 0.7; }
-  .td-members-empty { margin: 0; opacity: 0.7; font-size: 0.9rem; }
-  .td-switch { display: flex; align-items: flex-start; gap: 12px; cursor: pointer; }
-  .td-switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-  .td-switch-track { flex: none; position: relative; width: 40px; height: 22px; margin-top: 1px; border-radius: 999px; background: rgba(255, 255, 255, 0.16); border: 1px solid var(--line); transition: background 0.18s ease; }
-  .td-switch-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform 0.18s ease; }
-  .td-switch input:checked + .td-switch-track { background: #45e0d2; border-color: #45e0d2; }
-  .td-switch input:checked + .td-switch-track::after { transform: translateX(18px); }
-  .td-switch input:focus-visible + .td-switch-track { outline: 2px solid #45e0d2; outline-offset: 2px; }
-  .td-switch strong { display: block; }
-  .td-switch small { display: block; opacity: 0.7; margin-top: 2px; }
-  .td-calendar::backdrop { background: rgba(4, 6, 12, 0.72); backdrop-filter: blur(3px); }
-  .td-calendar-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
-  .td-calendar-head h2 { margin: 0; font-size: 1.1rem; }
-  .td-calendar-head button { min-width: 38px; }
-  .td-calendar > .md-form { margin: 0 0 12px; }
-  .td-dialog-flash { margin: 0 0 12px; display: grid; gap: 6px; }
-  .td-dialog-flash .message { margin: 0; }
-  .td-calendar > .md-form:last-child { margin-bottom: 0; }
-  .td-back { display: none; }
-  .td-export-dialog { position: fixed; inset: 0; margin: auto; z-index: 50; width: min(440px, calc(100vw - 32px)); box-sizing: border-box; color: var(--ink); background: rgb(22, 25, 34); border: 1px solid var(--line); border-radius: 18px; padding: 18px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6); }
-  .td-export-dialog h2 { margin: 0 0 8px; font-size: 1.1rem; }
-  .td-export-dialog p { margin: 0 0 10px; }
-  .td-export-dialog form { display: inline; }
-  .td-export-x { position: absolute; top: 10px; right: 10px; min-width: 32px; padding: 4px 8px; background: transparent; border: 1px solid var(--line); color: var(--muted); }
-  @media (max-width: 860px) {
-    .app-main { margin: 18px 16px 32px; }
-    .td { grid-template-columns: 1fr; height: auto; min-height: 0; border-left: 1px solid var(--line); border-radius: 18px; }
-    .td-list { border-right: 0; }
-    .td.has-ticket .td-list { display: none; }
-    .td:not(.has-ticket) .td-pane { display: none; }
-    .td-back { display: inline-block; }
-    .td-body { max-height: none; }
-  }
-`;
-
-// Tickets en deux colonnes : la liste (Ouverts / Fermes, nouveaux messages en premier) et la
-// conversation du ticket choisi, ou « Aucun ticket ouvert ».
-// Ouvrir / traiter les tickets selon la liste gardee (envoyee par rooky-tv quand elle change) ;
-// streamer et admins toujours ; pas encore de liste : rooky-tv tranche a l'action.
-function canHandleTickets(viewer, live, doc) {
-  if (viewer.admin || viewer.password || viewer.r === "streamer" || live?.seeAll) return true;
-  const perms = readPlanning(doc.channel).ticketPerms;
-  return !perms || perms.ids.includes(String(viewer.u || ""));
-}
-
-function renderTicketDesk(res, doc, viewer, live, data, flash, tab) {
-  const rights = modoRights(viewer, live);
-  const canReply = rights.tickets === "edit" && canHandleTickets(viewer, live, doc);
-  const tickets = Array.isArray(live.tickets) ? live.tickets : null;
-  const ticket = data?.ticket || null;
-  const closedTab = tab === "fermes" || (!tab && ticket && ticket.status !== "open");
-  const q = closedTab ? "?vue=fermes" : "";
-  const initial = (name) => escapeHtml((String(name || "?").trim()[0] || "?").toUpperCase());
-  // Avatar Discord de la personne qui a ouvert le ticket (sinon son initiale).
-  const avatar = (t) => {
-    const picture = /^https:\/\//.test(String(t?.avatar || ""))
-      ? `<img class="td-avatar" src="${escapeHtml(t.avatar)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
-      : `<span class="td-avatar" aria-hidden="true">${initial(t?.owner)}</span>`;
-    return `<span class="td-avatar-wrap">${picture}</span>`;
-  };
-  const item = (t) => {
-    const unread = t.status === "open" && t.unread;
-    const dot = t.status !== "open" ? "off" : unread ? "new" : "";
-    const sub = unread ? t.lastMessage || "Nouveau message" : t.reason || t.lastMessage || "Sans raison";
-    const presence = ["online", "idle", "dnd"].includes(t.presence) ? t.presence : "offline";
-    const presenceLabel = { online: "En ligne", idle: "Absent", dnd: "Ne pas déranger", offline: "Hors ligne" }[presence];
-    return `<a class="td-item${ticket && ticket.id === t.id ? " on" : ""}${unread ? " unread" : ""}" href="/modo/tickets/${t.id}${q}">
-      ${avatar(t)}
-      <span class="td-item-main">
-        <span class="td-item-top"><span class="td-name">${escapeHtml(t.owner)}</span><span class="td-id">#${t.id}</span></span>
-        <span class="td-sub"><span class="td-dot ${dot}"></span><span class="td-sub-text">${unread ? "<strong>Nouveau message</strong> · " : ""}${escapeHtml(sub)}</span>${t.status === "open" ? `<span class="td-presence ${presence}" title="Discord : ${presenceLabel}" ><i aria-hidden="true"></i>${presenceLabel}</span>` : ""}</span>
-      </span>
-    </a>`;
-  };
-  const open = (tickets || []).filter((t) => t.status === "open");
-  const fresh = open.filter((t) => t.unread);
-  const ongoing = open.filter((t) => !t.unread);
-  const closed = (tickets || []).filter((t) => t.status !== "open");
-  const group = (label, list) => (list.length ? `<div class="td-group">${label} <b>${list.length}</b></div>${list.map(item).join("")}` : "");
-  const listHtml = tickets === null
-    ? `<p class="td-none">Tu n'as pas acces aux tickets (droit « Tickets » des groupes d'acces du planning).</p>`
-    : closedTab
-      ? group("Fermes", closed) || `<p class="td-none">Aucun ticket ferme.</p>`
-      : group("Nouveaux messages", fresh) + group("En cours", ongoing) || `<p class="td-none">Aucun ticket ouvert. Les tickets ouverts sur le Discord (en MP) arrivent ici.</p>`;
-
-  let pane = `<div class="td-empty"><span class="td-empty-icon">💬</span><strong>Aucun ticket ouvert</strong><span>Choisis un ticket dans la liste pour lire sa conversation.</span></div>`;
-  if (data?.error && !ticket) {
-    pane = `<div class="td-empty"><span class="td-empty-icon">⚠️</span><strong>Ticket indisponible</strong><span>${escapeHtml(data.error)}</span></div>`;
-  }
-  if (ticket) {
-    const messages = Array.isArray(data.messages) ? data.messages : [];
-    // Messages facon Discord : avatar, nom, badge, date ; messages suivis du meme auteur regroupes ;
-    // separateur par jour ; notes staff (jamais envoyees au membre) sur fond ambre.
-    const dayKey = (at) => new Date(at).toLocaleDateString("fr-CA", { timeZone: PLANNING_PARIS });
-    const dayLabelOf = (at) => new Date(at).toLocaleDateString("fr-FR", { timeZone: PLANNING_PARIS, day: "numeric", month: "short", year: "numeric" });
-    const timeOf = (at) => new Date(at).toLocaleTimeString("fr-FR", { timeZone: PLANNING_PARIS, hour: "2-digit", minute: "2-digit" });
-    const face = (url, name) =>
-      /^https:\/\//.test(String(url || ""))
-        ? `<img class="cm-av" src="${escapeHtml(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
-        : `<span class="cm-av">${initial(name)}</span>`;
-    // Modifier un message de l'equipe : le sien (streamer / admins : tous). Reponse : ticket ouvert et
-    // MP retrouvable (le MP du membre est modifie aussi) ; note staff : toujours.
-    const editAll = !!(viewer.admin || viewer.password || viewer.r === "streamer" || live?.seeAll || data.seeAll || live?.rookyAdmin);
-    const canEditMessage = (m) => canReply
-      && (m.direction === "note" || (m.direction === "out" && ticket.status === "open" && m.inDm))
-      && (editAll || (viewer.u && String(m.authorId || "") === String(viewer.u)));
-    const editedLabel = (m) => (m.editedAt ? `<span class="cm-edited" title="Modifié le ${escapeHtml(modoDateTime(m.editedAt))}">(modifié)</span>` : "");
-    let prev = null;
-    let prevDay = "";
-    const bubbles = messages
-      .map((m) => {
-        const images = (m.attachments || [])
-          .filter((a) => /^https:\/\//.test(a.url || ""))
-          .map((a) =>
-            /^image\//.test(a.type || "")
-              ? `<a href="${escapeHtml(a.url)}" target="_blank" rel="noreferrer"><img class="cm-img" src="${escapeHtml(a.url)}" alt="" referrerpolicy="no-referrer" /></a>`
-              : `<a href="${escapeHtml(a.url)}" target="_blank" rel="noreferrer">\ud83d\udcce ${escapeHtml(a.name || "piece jointe")}</a>`
-          )
-          .join("");
-        const day = dayKey(m.at);
-        const sep = day !== prevDay ? `<div class="cm-day"><span>${escapeHtml(dayLabelOf(m.at))}</span></div>` : "";
-        prevDay = day;
-        if (m.direction === "system") {
-          prev = null;
-          // Creneaux proposes (rooky-tv) : carte, une ligne par creneau « • jour · de → a || titres ».
-          const lines = String(m.content || "").split("\n");
-          if (/^📤 /u.test(lines[0]) && lines.some((l) => l.startsWith("• "))) {
-            const items = lines.filter((l) => l.startsWith("• ")).map((l) => {
-              const [when, titles] = l.slice(2).split(" || ");
-              return `<li><strong>${escapeHtml(when)}</strong>${titles ? `<small>${escapeHtml(titles)}</small>` : ""}</li>`;
-            });
-            const foot = lines.slice(1).filter((l) => l.trim() && !l.startsWith("• "));
-            return `${sep}<div class="cm-card"><div class="cm-card-head">${escapeHtml(lines[0])}<time>${escapeHtml(timeOf(m.at))}</time></div><ul>${items.join("")}</ul>${foot.length ? `<div class="cm-card-foot">${foot.map(escapeHtml).join("<br />")}</div>` : ""}</div>`;
-          }
-          return `${sep}<div class="cm-sys">${escapeHtml(m.content)} · ${escapeHtml(timeOf(m.at))}</div>`;
-        }
-        const isMember = m.direction === "in";
-        const name = isMember ? ticket.owner || "Membre" : m.author || "Equipe";
-        const authorKey = `${m.direction}:${isMember ? "membre" : m.author || ""}`;
-        const grouped = !sep && prev && prev.key === authorKey && new Date(m.at) - new Date(prev.at) < 7 * 60000;
-        prev = { key: authorKey, at: m.at };
-        const badge = isMember
-          ? `<span class="cm-badge">Membre</span>`
-          : m.direction === "note"
-            ? `<span class="cm-badge note">\ud83d\udd12 Note staff</span>`
-            : `<span class="cm-badge staff">Equipe</span>${m.anonymous ? `<span class="cm-badge">anonyme</span>` : ""}`;
-        const editable = canEditMessage(m);
-        const editForm = editable
-          ? `<form method="post" class="cm-edit" hidden>
-              <input type="hidden" name="message_id" value="${Number(m.id) || 0}" />
-              <textarea name="content" rows="3" maxlength="3500" aria-label="Modifier le message">${escapeHtml(m.content)}</textarea>
-              <div class="cm-edit-row"><small>${m.direction === "out" ? "Le MP du membre sera modifié aussi." : "Note staff : le membre ne la voit pas."}</small><button type="button" class="secondary cm-edit-cancel">Annuler</button><button type="submit" name="action" value="edit_message">Enregistrer</button></div>
-            </form>`
-          : "";
-        const body = `<div class="cm-text">${escapeHtml(m.content)}${editedLabel(m)}</div>${editForm}${images}`;
-        return `${sep}<div class="cm-row${m.direction === "note" ? " note" : ""}${grouped ? " grouped" : ""}">
-          ${grouped ? `<span class="cm-gutter">${escapeHtml(timeOf(m.at))}</span>` : face(isMember ? ticket.avatar : m.avatar, name)}
-          <div class="cm-main">${grouped ? "" : `<div class="cm-head"><strong class="${isMember ? "" : "staff"}">${escapeHtml(name)}</strong>${badge}<time>${escapeHtml(timeOf(m.at))}</time></div>`}${body}</div>
-          ${editable ? `<button type="button" class="cm-edit-open" title="Modifier le message" aria-label="Modifier le message">✏️ Modifier</button>` : ""}
-        </div>`;
-      })
-      .join("");
-    const ban = ticket.ban
-      ? `<div class="message error">🚫 Banni des tickets (casier, fiche #${escapeHtml(String(ticket.ban.ficheId))}${
-          ticket.ban.expiresInSeconds ? `, encore ${escapeHtml(String(Math.ceil(ticket.ban.expiresInSeconds / 3600)))} h` : ", definitif"
-        })${ticket.ban.reason ? ` : ${escapeHtml(ticket.ban.reason)}` : ""}</div>`
-      : "";
-    const banForm = canReply && !ticket.ban
-      ? `<dialog class="td-export-dialog" id="td-ban-dialog">
-          <button type="button" class="td-export-x" aria-label="Annuler" title="Annuler" onclick="this.closest('dialog').close()">✕</button>
-          <h2>🚫 Bannir des tickets</h2>
-          <form method="post" class="mt-reply">
-            <input type="text" name="reason" maxlength="500" placeholder="Motif (obligatoire)" required />
-            <input type="text" name="duration" maxlength="12" placeholder="Duree : 30m, 12h, 7j, 2sem — vide = definitif" />
-            <p class="md-hint">Inscrit au casier du membre, comme le ban tickets des salons Discord : il ne pourra plus ouvrir de ticket, ni en salon ni en MP. Le ticket est ferme.</p>
-            <div class="mt-actions"><button type="button" class="secondary" onclick="this.closest('dialog').close()">Annuler</button><button type="submit" name="action" value="ban" class="danger">Confirmer le bannissement</button></div>
-          </form>
-        </dialog>`
-      : "";
-    // Creneaux : deux menus separes (Proposer / Reponses), chacun dans sa fenetre.
-    const slotMenus = renderSlotMenus(doc, ticket, data.canDecide === true, data.guestTitles && typeof data.guestTitles === "object" ? data.guestTitles : null);
-    pane = `
-      <header class="td-head">
-        <div class="td-head-main">
-          <a class="td-back" href="/modo/tickets${q}">←</a>
-          ${avatar(ticket)}
-          <div>
-            <h2>${escapeHtml(ticket.owner)} <span class="td-id">#${ticket.id}</span> ${ticket.status === "open" ? `<span class="md-tag ok">Ouvert</span>` : `<span class="md-tag">Ferme${ticket.closedBy ? ` par ${escapeHtml(ticket.closedBy)}` : ""}</span>`}</h2>
-            <p>${escapeHtml(ticket.reason || "Sans raison")} · ouvert le ${escapeHtml(modoDateTime(ticket.createdAt))}${ticket.openedBy ? ` par ${escapeHtml(ticket.openedBy)} (equipe)` : ""} · echange en MP avec le bot</p>
-          </div>
-        </div>
-        ${canReply ? `<div class="td-head-actions">
-          <form method="post" class="td-category-form">
-            <select name="reason" aria-label="Catégorie du ticket">
-              ${[...new Set([ticket.reason || "", ...(Array.isArray(data.reasons) ? data.reasons : [])])].map((reason) => `<option value="${escapeHtml(reason)}"${reason === (ticket.reason || "") ? " selected" : ""}>${escapeHtml(reason || "Sans catégorie")}</option>`).join("")}
-            </select>
-            <button type="submit" name="action" value="category" class="secondary">Changer</button>
-          </form>
-          <form method="post" class="td-export-form"><button type="submit" name="action" value="export" class="secondary" title="Transcript PDF dans le salon des logs tickets">\ud83d\udcc4 Exporter</button></form>
-          ${!ticket.ban ? `<button type="button" class="danger" onclick="document.getElementById('td-ban-dialog')?.showModal()">🚫 Bannir</button>` : ""}
-          <form method="post" class="td-status-form">${ticket.status === "open" ? `<button type="submit" name="action" value="close" class="secondary">Fermer le ticket</button>` : `<button type="submit" name="action" value="reopen" class="secondary">Rouvrir le ticket</button>`}</form>
-        </div>` : ""}
-      </header>
-      ${banForm}
-      ${canReply && flash?.exported ? `<dialog class="td-export-dialog" id="td-export-dialog" open>
-        <button type="button" class="td-export-x" aria-label="Annuler" title="Annuler" onclick="this.closest('dialog').close()">\u2715</button>
-        <h2>\ud83d\udcc4 Ticket exporte</h2>
-        <p>Le transcript est dans le salon des logs tickets. L'envoyer aussi a <strong>${escapeHtml(ticket.owner)}</strong> en MP ?</p>
-        <p class="md-hint">Sa copie ne contient pas les notes staff, et les reponses anonymes restent signees « Equipe ».</p>
-        <div class="mt-actions">
-          <form method="post"><button type="submit" name="action" value="transcript_send">Envoyer au membre</button></form>
-          <button type="button" class="secondary" onclick="this.closest('dialog').close()">Annuler</button>
-        </div>
-        <script>try { const u = new URL(location.href); u.searchParams.delete("exported"); history.replaceState(history.state, "", u); } catch (e) {}</script>
-      </dialog>` : ""}
-      <div class="td-body" id="td-body">
-        ${renderMessages(flash)}
-        ${data.error ? `<div class="message error">${escapeHtml(data.error)}</div>` : ""}
-        ${ban}
-        <div class="cm-chat">${bubbles || `<p class="md-empty">Pas encore de message.</p>`}</div>
-      </div>
-      <div class="td-toast" id="td-toast" hidden></div>
-      <p class="td-livewarn" id="td-livewarn" hidden></p>
-      <button type="button" class="td-new" id="td-new" hidden>Nouveau message — afficher</button>
-      <div class="td-typing" id="td-typing" hidden><span class="td-dots"><i></i><i></i><i></i></span><span><strong>${escapeHtml(ticket.owner)}</strong> est en train d'ecrire…</span></div>
-      ${
-        canReply
-          ? ticket.status === "open"
-            ? `<form method="post" class="td-compose mt-reply">
-                <textarea name="content" rows="3" maxlength="3500" placeholder="Repondre a ${escapeHtml(ticket.owner)}"></textarea>
-                <div class="td-compose-row">
-                  <label class="cm-anon" title="Signé « l'équipe » au lieu de ton nom"><input type="checkbox" name="anonymous" value="1" /> Anonyme</label>
-                  <span class="cm-actions"><button type="button" class="secondary td-menu-open" data-dialog="td-slots-propose">\ud83d\udcc5 Proposer</button><button type="button" class="secondary td-menu-open" data-dialog="td-slots-answers">\ud83d\udccb R\u00e9ponses${slotMenus.todo ? ` <span class="td-badge">${slotMenus.todo}</span>` : ""}</button><button type="submit" name="action" value="note" class="secondary" title="Visible seulement par l'equipe">\ud83d\udd12 Note staff</button><button type="submit" name="action" value="reply">Envoyer</button></span>
-                </div>
-              </form>`
-            : `<form method="post" class="td-compose mt-reply">
-                <textarea name="content" rows="2" maxlength="3500" placeholder="Note staff (ticket ferme : le membre ne la voit pas)"></textarea>
-                <div class="td-compose-row"><span class="md-hint">Ticket ferme : seules les notes staff sont possibles.</span><span class="cm-actions"><button type="button" class="secondary td-menu-open" data-dialog="td-slots-propose">\ud83d\udcc5 Proposer</button><button type="button" class="secondary td-menu-open" data-dialog="td-slots-answers">\ud83d\udccb R\u00e9ponses${slotMenus.todo ? ` <span class="td-badge">${slotMenus.todo}</span>` : ""}</button><button type="submit" name="action" value="note" class="secondary">\ud83d\udd12 Note staff</button></span></div>
-              </form>`
-          : `<div class="td-compose"><p class="md-empty">Lecture seule : ton groupe peut lire les tickets, pas y repondre.</p></div>`
-      }
-      <dialog class="td-calendar" id="td-slots-propose">
-        <div class="td-calendar-head"><h2>\ud83d\udcc5 Proposer des cr\u00e9neaux \u00e0 ${escapeHtml(ticket.owner)}</h2><button type="button" class="secondary td-dialog-close" aria-label="Fermer">\u2715</button></div>
-        ${slotMenus.propose}
-      </dialog>
-      <dialog class="td-calendar" id="td-slots-answers">
-        <div class="td-calendar-head"><h2>\ud83d\udccb R\u00e9ponses de ${escapeHtml(ticket.owner)}</h2><button type="button" class="secondary td-dialog-close" aria-label="Fermer">\u2715</button></div>
-        ${slotMenus.answers}
-      </dialog>`;
-  }
-
-  const inner = `
-    <style>${TICKET_DESK_CSS}</style>
-    ${modoNav("tickets", live, rights)}
-    ${!ticket ? renderMessages(flash) : ""}
-    ${live.error ? `<div class="message error">rooky-tv : ${escapeHtml(live.error)}</div>` : ""}
-    <section class="td${ticket || data?.error ? " has-ticket" : ""}"${
-      ticket
-        ? ` data-ticket="${ticket.id}" data-last="${Math.max(0, ...(Array.isArray(data.messages) ? data.messages.map((m) => Number(m.id) || 0) : [0]))}" data-edit="${Math.max(0, ...(Array.isArray(data.messages) ? data.messages.map((m) => (m.editedAt ? new Date(m.editedAt).getTime() || 0 : 0)) : [0]))}" data-status="${escapeHtml(ticket.status)}"`
-        : ""
-    }>
-      <aside class="td-list">
-        <div class="td-resize" id="td-resize" role="separator" aria-orientation="vertical" aria-label="Largeur de la liste des tickets" title="Glisser pour élargir ou réduire (double-clic : largeur par défaut)" data-user="${escapeHtml(String(viewer.u || (viewer.password ? "admin" : "")))}"></div>
-        ${
-          live.rookyAdmin && Array.isArray(live.channels)
-            ? `<form method="get" action="/modo/tickets" class="td-chan"><select name="chaine" aria-label="Chaine des tickets" onchange="this.form.submit()">
-                <option value="">#${escapeHtml(doc.channel || "")} (ce site)</option>
-                ${live.channels
-                  .filter((c) => c.channel !== doc.channel)
-                  .map((c) => `<option value="${escapeHtml(c.channel)}"${live.ticketChannel === c.channel ? " selected" : ""}>#${escapeHtml(c.channel)}${c.open ? ` (${Number(c.open)})` : ""}</option>`)
-                  .join("")}
-              </select><noscript><button type="submit">OK</button></noscript></form>`
-            : ""
-        }
-        ${
-          canReply && (!live.ticketChannel || live.ticketChannel === doc.channel) && canHandleTickets(viewer, live, doc)
-            ? `<button type="button" class="td-new-open" id="td-new-open" style="width:100%;margin:0 0 10px;">➕ Ouvrir un ticket</button>
-              <dialog class="td-calendar" id="td-new-dialog" style="width:min(480px, calc(100vw - 32px));" aria-label="Ouvrir un ticket">
-                <div class="td-calendar-head"><h2>➕ Ouvrir un ticket</h2><button type="button" id="td-new-close" aria-label="Fermer">✕</button></div>
-                <form method="post" action="/modo/tickets/ouvrir" id="td-new-form" style="display:grid;gap:10px;">
-                  <label class="td-switch">
-                    <input type="checkbox" name="mode" value="salon" />
-                    <span class="td-switch-track" aria-hidden="true"></span>
-                    <span><strong>Ticket classique (salon Discord)</strong><small>Éteint : ticket en MP avec le bot (1 membre, tu réponds ici). Allumé : salon sur le serveur, plusieurs membres possibles.</small></span>
-                  </label>
-                  <input type="text" name="membre" id="td-new-member" autocomplete="off" placeholder="Rechercher un membre : pseudo Discord ou ID" aria-label="Membre du serveur Discord" />
-                  <div id="td-new-results" class="td-members" role="listbox" aria-label="Membres trouvés"></div>
-                  <div id="td-new-chips" class="td-members"></div>
-                  <input type="hidden" name="userId" id="td-new-id" />
-                  <input type="hidden" name="userIds" id="td-new-ids" />
-                  <input type="text" name="motif" maxlength="120" placeholder="Motif (facultatif)" aria-label="Motif du ticket" />
-                  <button type="submit" id="td-new-submit">Ouvrir le ticket en MP</button>
-                  <small id="td-new-hint" style="opacity:.7;">Le membre reçoit un MP du bot ; tu lui réponds ici.</small>
-                </form>
-              </dialog>
-              <script>
-                (() => {
-                  const dialog = document.getElementById("td-new-dialog");
-                  document.getElementById("td-new-open")?.addEventListener("click", () => { dialog?.showModal(); document.getElementById("td-new-member")?.focus(); });
-                  document.getElementById("td-new-close")?.addEventListener("click", () => dialog?.close());
-                  dialog?.addEventListener("click", (event) => { if (event.target === dialog) dialog.close(); });
-                  const form = document.getElementById("td-new-form");
-                  const input = document.getElementById("td-new-member");
-                  const results = document.getElementById("td-new-results");
-                  const hidden = document.getElementById("td-new-id");
-                  const idsField = document.getElementById("td-new-ids");
-                  const chips = document.getElementById("td-new-chips");
-                  const submit = document.getElementById("td-new-submit");
-                  const hint = document.getElementById("td-new-hint");
-                  if (!form || !input || !results || !hidden) return;
-                  let timer = null;
-                  let selected = null;
-                  const picked = new Map();
-                  const isId = (v) => v.length >= 15 && v.length <= 25 && [...v].every((c) => c >= "0" && c <= "9");
-                  const salon = () => (form.querySelector("input[name=mode]:checked") || {}).value === "salon";
-                  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
-                  // Carte d'un membre : une ligne Discord, une ligne Twitch (noms et ID).
-                  const card = (m, onClick, removable) => {
-                    const b = el("button", "td-member" + (removable ? " picked" : ""));
-                    b.type = "button";
-                    if (m.avatar) { const img = el("img"); img.src = m.avatar; img.alt = ""; img.referrerPolicy = "no-referrer"; b.append(img); } else b.append(el("span", "td-member-noimg"));
-                    const text = el("span", "td-member-text");
-                    const d = el("span", "td-member-line");
-                    d.append(el("b", "", "Discord :"), document.createTextNode(" " + (m.name || m.id) + (m.username && m.username !== m.name ? " (@" + m.username + ")" : "") + " - " + m.id));
-                    const t = el("span", "td-member-line");
-                    t.append(el("b", "tw", "Twitch :"), m.twitch
-                      ? document.createTextNode(" " + (m.twitch.name || m.twitch.login) + (m.twitch.id ? " - " + m.twitch.id : ""))
-                      : el("i", "", " non lié"));
-                    text.append(d, t);
-                    b.append(text);
-                    if (removable) b.append(el("span", "td-member-x", "✕"));
-                    b.addEventListener("click", onClick);
-                    return b;
-                  };
-                  const sync = () => {
-                    const isSalon = salon();
-                    submit.textContent = isSalon ? "Créer le salon de ticket sur Discord" : "Ouvrir le ticket en MP";
-                    hint.textContent = isSalon ? "Clique sur un ou plusieurs membres : ils sont mentionnés dans un nouveau salon de ticket sur le serveur." : "Le membre reçoit un MP du bot ; tu lui réponds ici.";
-                    if (!isSalon && picked.size && !selected) selected = [...picked.values()][0];
-                    const shown = isSalon ? [...picked.values()] : selected ? [selected] : [];
-                    idsField.value = isSalon ? [...picked.keys()].join(",") : "";
-                    hidden.value = !isSalon && selected ? selected.id : "";
-                    chips.replaceChildren(...shown.map((m) => card(m, () => { picked.delete(m.id); if (selected && selected.id === m.id) selected = null; sync(); }, true)));
-                  };
-                  const choose = (m) => {
-                    if (salon()) picked.set(m.id, m);
-                    else { selected = m; picked.clear(); picked.set(m.id, m); }
-                    input.value = "";
-                    results.replaceChildren();
-                    sync();
-                  };
-                  form.querySelectorAll("input[name=mode]").forEach((r) => r.addEventListener("change", () => { if (!salon() && picked.size > 1) { selected = [...picked.values()][0]; } sync(); }));
-                  form.addEventListener("submit", () => {
-                    const v = input.value.trim();
-                    if (isId(v)) choose({ id: v, name: v, username: "" });
-                    sync();
-                  });
-                  input.addEventListener("input", () => {
-                    clearTimeout(timer);
-                    const q = input.value.trim();
-                    if (q.length < 2) { results.replaceChildren(); return; }
-                    timer = setTimeout(async () => {
-                      try {
-                        const res = await fetch("/modo/tickets/membres?q=" + encodeURIComponent(q), { headers: { Accept: "application/json" } });
-                        const data = await res.json();
-                        const found = Array.isArray(data.members) ? data.members : [];
-                        results.replaceChildren(...(found.length ? found.map((m) => card(m, () => choose(m), false)) : [el("p", "td-members-empty", data.error || "Aucun membre trouvé.")]));
-                      } catch {}
-                    }, 250);
-                  });
-                  sync();
-                })();
-              </script>`
-            : ""
-        }
-        <nav class="td-tabs"><a href="/modo/tickets${ticket ? `/${ticket.id}` : ""}?vue=ouverts" class="${closedTab ? "" : "on"}">Ouverts${open.length ? ` (${open.length})` : ""}</a><a href="/modo/tickets${ticket ? `/${ticket.id}` : ""}?vue=fermes" class="${closedTab ? "on" : ""}">Fermes</a></nav>
-        <div class="td-scroll">${listHtml}</div>
-      </aside>
-      <div class="td-pane">${pane}</div>
-    </section>
-    <script>
-      (() => {
-        // Menus des creneaux (Proposer / Reponses) : les boutons sont dans la zone de saisie, qui
-        // peut etre remplacee sur place, d'ou l'ecoute sur le document.
-        document.addEventListener("click", (event) => {
-          const open = event.target.closest(".td-menu-open");
-          if (open) { document.getElementById(open.dataset.dialog)?.showModal(); return; }
-          if (event.target.closest(".td-dialog-close")) { event.target.closest("dialog")?.close(); return; }
-          if (event.target.matches("#td-slots-propose, #td-slots-answers")) event.target.close();
-        });
-        // Apres une action dans un menu, il se rouvre (parametre menu=proposer|reponses).
-        try {
-          const u = new URL(location.href);
-          const menu = u.searchParams.get("menu");
-          if (menu) {
-            const dialog = document.getElementById(menu === "reponses" ? "td-slots-answers" : "td-slots-propose");
-            // Message du dernier envoi (erreur ou succes) : en haut du menu, sinon cache derriere lui.
-            const flashes = [...document.querySelectorAll("#td-body > .message")];
-            if (dialog && flashes.length) {
-              const box = document.createElement("div");
-              box.className = "td-dialog-flash";
-              flashes.forEach((m) => box.append(m.cloneNode(true)));
-              dialog.querySelector(".td-calendar-head")?.after(box);
-            }
-            dialog?.showModal();
-            u.searchParams.delete("menu");
-            history.replaceState(history.state, "", u);
-          }
-        } catch (e) {}
-        // Rafraichissement partiel (jamais toute la page) : la liste des tickets, le menu, la
-        // conversation et l'en-tete du ticket sont remplaces sur place ; la zone de reponse et les
-        // formulaires ouverts ne bougent pas. Reponse et note staff envoyees sans recharger.
-        // Page fixe (ordinateur) : la zone tickets prend exactement la hauteur restante sous le
-        // bandeau, seule la conversation defile (pas de 2e ascenseur pour toute la page).
-        const fitDesk = () => {
-          const td = document.querySelector("section.td");
-          if (!td) return;
-          if (window.matchMedia("(max-width: 860px)").matches) { td.style.height = ""; return; }
-          const top = td.getBoundingClientRect().top + window.scrollY;
-          let height = Math.max(420, window.innerHeight - top);
-          td.style.height = height + "px";
-          // Marges sous la zone (bas de page) : on retire ce qui depasse encore de l'ecran.
-          const overflow = document.documentElement.scrollHeight - window.innerHeight;
-          if (overflow > 0) td.style.height = Math.max(420, height - overflow) + "px";
-          window.scrollTo(0, 0);
-        };
-        fitDesk();
-        window.addEventListener("resize", fitDesk);
-
-        // Largeur de la liste a gauche : glisser la poignee, gardee pour cette personne (navigateur).
-        (() => {
-          const td = document.querySelector("section.td");
-          const grip = document.getElementById("td-resize");
-          if (!td || !grip) return;
-          const key = "td-list-width:" + (grip.dataset.user || "moi");
-          const MIN = 200, MAX = 560;
-          const apply = (w) => { if (w) td.style.setProperty("--td-list", Math.round(w) + "px"); else td.style.removeProperty("--td-list"); };
-          try { const saved = Number(localStorage.getItem(key)); if (saved >= MIN && saved <= MAX) apply(saved); } catch (e) {}
-          grip.addEventListener("pointerdown", (event) => {
-            if (window.matchMedia("(max-width: 860px)").matches) return;
-            event.preventDefault();
-            grip.setPointerCapture(event.pointerId);
-            td.classList.add("resizing");
-            const left = td.getBoundingClientRect().left;
-            let width = 0;
-            const move = (e) => { width = Math.min(MAX, Math.max(MIN, e.clientX - left)); apply(width); };
-            const up = () => {
-              td.classList.remove("resizing");
-              grip.removeEventListener("pointermove", move);
-              grip.removeEventListener("pointerup", up);
-              grip.removeEventListener("pointercancel", up);
-              if (width) { try { localStorage.setItem(key, String(Math.round(width))); } catch (e) {} }
-            };
-            grip.addEventListener("pointermove", move);
-            grip.addEventListener("pointerup", up);
-            grip.addEventListener("pointercancel", up);
-          });
-          grip.addEventListener("dblclick", () => { apply(0); try { localStorage.removeItem(key); } catch (e) {} });
-        })();
-        const scrollDown = () => { const b = document.getElementById("td-body"); if (b) b.scrollTop = b.scrollHeight; };
-        scrollDown();
-        let lastKey = 0;
-        document.addEventListener("input", (event) => { if (event.target.matches(".td-compose textarea")) lastKey = Date.now(); });
-        const parse = async (res) => new DOMParser().parseFromString(await res.text(), "text/html");
-        const replace = (sel, doc2) => {
-          const a = document.querySelector(sel);
-          const b = doc2.querySelector(sel);
-          if (a && b) a.replaceWith(b);
-        };
-        const swap = (doc2) => {
-          replace(".td-scroll", doc2);
-          replace(".td-tabs", doc2);
-          replace("aside.side", doc2);
-          const desk = document.querySelector(".td[data-ticket]");
-          const desk2 = doc2.querySelector(".td[data-ticket]");
-          if (!desk || !desk2) return;
-          const body = document.getElementById("td-body");
-          const atBottom = !body || body.scrollHeight - body.scrollTop - body.clientHeight < 120;
-          replace(".td-head", doc2);
-          // Un message en cours de modification : la conversation attend (rafraichie apres).
-          if (document.querySelector(".cm-edit:not([hidden])")) return;
-          replace(".cm-chat", doc2);
-          desk.dataset.last = desk2.dataset.last;
-          desk.dataset.edit = desk2.dataset.edit;
-          if (atBottom) scrollDown();
-          // Ticket ferme / rouvert : la zone de reponse change directement, sans recharger la page.
-          if (desk2.dataset.status !== desk.dataset.status) {
-            replace(".td-compose", doc2);
-            desk.dataset.status = desk2.dataset.status;
-          }
-        };
-        const refresh = async () => {
-          try {
-            const res = await fetch(location.href, { headers: { "X-Partial": "1" } });
-            if (res.ok && !res.redirected) swap(await parse(res));
-          } catch {}
-        };
-        // Liste des tickets et menu : toutes les 15 s.
-        setInterval(() => { if (!document.hidden) refresh(); }, 15000);
-
-        // Onglets Ouverts / Fermes : seule la liste (et ses compteurs) change. Le ticket affiche a
-        // droite reste en place et l'URL suit avec pushState, sans navigation complete du navigateur.
-        const loadTicketTab = async (href, push = true) => {
-          try {
-            const res = await fetch(href, { headers: { "X-Partial": "1" } });
-            if (!res.ok) return;
-            const doc2 = await parse(res);
-            replace(".td-scroll", doc2);
-            replace(".td-tabs", doc2);
-            replace("aside.side", doc2);
-            if (push) history.pushState({ ticketTab: true }, "", href);
-          } catch {}
-        };
-        document.addEventListener("click", (event) => {
-          const link = event.target.closest(".td-tabs a");
-          if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-          event.preventDefault();
-          loadTicketTab(link.href);
-        });
-        window.addEventListener("popstate", () => loadTicketTab(location.href, false));
-
-        const desk = document.querySelector(".td[data-ticket]");
-        if (!desk) return;
-
-        const typingBox = document.getElementById("td-typing");
-        const newBox = document.getElementById("td-new");
-        const toastBox = document.getElementById("td-toast");
-        newBox.addEventListener("click", () => location.reload());
-        const toast = (doc2) => {
-          const msgs = [...doc2.querySelectorAll("#td-body > .message")];
-          if (!msgs.length) return null;
-          toastBox.replaceChildren(...msgs);
-          toastBox.hidden = false;
-          clearTimeout(toastBox._t);
-          toastBox._t = setTimeout(() => { toastBox.hidden = true; }, 4000);
-          return msgs.some((m) => m.classList.contains("error"));
-        };
-
-        // Envoyer / Note staff sans recharger la page.
-        document.addEventListener("submit", async (event) => {
-            const compose = event.target.closest(".td-compose");
-            if (!compose) return;
-            const action = event.submitter && event.submitter.value;
-            if (action !== "reply" && action !== "note") return;
-            event.preventDefault();
-            const data = new URLSearchParams(new FormData(compose));
-            data.set("action", action);
-            const buttons = [...compose.querySelectorAll("button")];
-            buttons.forEach((b) => { b.disabled = true; });
-            try {
-              const res = await fetch(location.pathname, { method: "POST", body: data, headers: { "Content-Type": "application/x-www-form-urlencoded" } });
-              const doc2 = await parse(res);
-              const failed = toast(doc2);
-              if (!failed) {
-                const box = compose.querySelector("textarea");
-                if (box) box.value = "";
-                const anon = compose.querySelector("input[name=anonymous]");
-                if (anon) anon.checked = false;
-                lastKey = 0;
-              }
-              swap(doc2);
-              scrollDown();
-            } catch {
-              compose.submit();
-            } finally {
-              buttons.forEach((b) => { b.disabled = false; });
-            }
-        });
-
-        // Modifier un message de l'equipe : le formulaire remplace le texte, envoi sans recharger.
-        const closeEdits = () => document.querySelectorAll(".cm-edit:not([hidden])").forEach((f) => {
-          f.hidden = true;
-          const text = f.parentElement?.querySelector(".cm-text");
-          if (text) text.hidden = false;
-        });
-        document.addEventListener("click", (event) => {
-          const open = event.target.closest(".cm-edit-open");
-          if (open) {
-            closeEdits();
-            const row = open.closest(".cm-row");
-            const form = row?.querySelector(".cm-edit");
-            if (!form) return;
-            row.querySelector(".cm-text").hidden = true;
-            form.hidden = false;
-            const box = form.querySelector("textarea");
-            box.focus();
-            box.setSelectionRange(box.value.length, box.value.length);
-            return;
-          }
-          if (event.target.closest(".cm-edit-cancel")) { closeEdits(); refresh(); }
-        });
-        document.addEventListener("keydown", (event) => {
-          if (event.key === "Escape" && event.target.closest?.(".cm-edit")) { closeEdits(); refresh(); }
-        });
-        document.addEventListener("submit", async (event) => {
-          const form = event.target.closest(".cm-edit");
-          if (!form) return;
-          event.preventDefault();
-          const data = new URLSearchParams(new FormData(form));
-          data.set("action", "edit_message");
-          const buttons = [...form.querySelectorAll("button")];
-          buttons.forEach((b) => { b.disabled = true; });
-          try {
-            const res = await fetch(location.pathname, { method: "POST", body: data, headers: { "Content-Type": "application/x-www-form-urlencoded" } });
-            const doc2 = await parse(res);
-            const failed = toast(doc2);
-            if (failed) { buttons.forEach((b) => { b.disabled = false; }); return; }
-            closeEdits();
-            swap(doc2);
-          } catch {
-            buttons.forEach((b) => { b.disabled = false; });
-          }
-        });
-
-        // Fermer / Rouvrir sans rechargement complet : l'en-tete, la conversation, la liste et la
-        // zone de saisie sont remplaces par leur version a jour.
-        document.addEventListener("submit", async (event) => {
-          const form = event.target.closest(".td-status-form");
-          if (!form) return;
-          event.preventDefault();
-          const button = event.submitter;
-          const data = new URLSearchParams(new FormData(form));
-          if (button?.value) data.set("action", button.value);
-          if (button) button.disabled = true;
-          try {
-            const res = await fetch(location.pathname, { method: "POST", body: data, headers: { "Content-Type": "application/x-www-form-urlencoded" } });
-            const doc2 = await parse(res);
-            toast(doc2);
-            swap(doc2);
-          } catch {
-            form.submit();
-          } finally {
-            if (button?.isConnected) button.disabled = false;
-          }
-        });
-
-        // Toutes les 3 s : « en train d'ecrire » dans les deux sens ; nouveau message -> conversation
-        // mise a jour sur place.
-        let busy = false;
-        const tick = async () => {
-          if (busy || document.hidden) return;
-          busy = true;
-          try {
-            const res = await fetch(location.pathname + "/live", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ typing: Date.now() - lastKey < 4000 && !!document.querySelector(".td-compose textarea")?.value.trim() })
-            });
-            const warn = document.getElementById("td-livewarn");
-            if (!res.ok) {
-              if (res.status === 404) { location.replace("/modo/tickets"); return; }
-              // rooky-tv pas a jour ou injoignable : on le dit au lieu d'echouer en silence.
-              const err = await res.json().catch(() => ({}));
-              warn.textContent = "Suivi en direct indisponible (en train d'ecrire, nouveaux messages)" + (err.error ? " : " + err.error : "") + ".";
-              warn.hidden = false;
-            } else {
-              const state = await res.json();
-              typingBox.hidden = !state.memberTyping;
-              warn.hidden = true;
-              if (state.lastId > Number(desk.dataset.last || 0) || state.editAt > Number(desk.dataset.edit || 0) || state.status !== desk.dataset.status) await refresh();
-            }
-          } catch {}
-          busy = false;
-        };
-        setInterval(tick, 1000);
-        tick();
-      })();
-    </script>`;
-  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-  res.end(renderPage(ticket ? `Ticket #${ticket.id}` : "Tickets", modoShell(doc, viewer, inner), { wide: true, side: modoSide(viewer, live, rights, closedTab ? "tickets-closed" : "tickets") }));
-}
-
-// Journal du suivi en direct des tickets (logs du conteneur) : une ligne quand l'etat change
-// (le membre commence / arrete d'ecrire), quand un modo tape (30 s au plus) et a chaque erreur
-// (1 par minute au plus) — pas une ligne toutes les 3 s.
-const ticketLiveLog = new Map();
-function logTicketLive(ticketId, message, stateKey) {
-  const key = `${ticketId}:${stateKey.startsWith("mod:") ? "mod" : stateKey.startsWith("err:") ? "err" : "member"}`;
-  if (ticketLiveLog.get(key) === stateKey) return;
-  const first = !ticketLiveLog.has(key);
-  ticketLiveLog.set(key, stateKey);
-  if (first && stateKey === "idle") return;
-  console.log(`[tickets-live] ticket #${ticketId} : ${message}`);
-}
-
-// Diagnostic de la frappe en MP (envoye par rooky-tv) : une ligne a l'ouverture du ticket puis quand
-// une valeur change. « jamais » / tres ancien pour la derniere frappe = Discord n'envoie pas la frappe
-// en MP a ce bot ; intent ABSENT = permission du bot ; « pret » ancien = bot pas redemarre.
-const ticketDiagLog = new Map();
-function logTicketDiag(ticketId, diag) {
-  if (!diag) return;
-  const ago = (iso) => {
-    if (!iso) return "jamais";
-    const s = Math.round((Date.now() - new Date(iso).getTime()) / 1000);
-    return s < 120 ? `il y a ${s} s` : s < 7200 ? `il y a ${Math.round(s / 60)} min` : `il y a ${Math.round(s / 3600)} h`;
-  };
-  const bots = (diag.bots || []).length
-    ? diag.bots.map((b) => `${b.scope}${b.tag ? ` (${b.tag})` : ""} : intent frappe MP ${b.intentOn ? "actif" : "ABSENT"}, pret ${ago(b.readyAt)}, derniere frappe recue (tous MP) ${ago(b.lastTypingAt)}, dernier MP recu ${ago(b.lastDmMessageAt)}`).join(" | ")
-    : "aucun etat de bot enregistre (bot pas demarre avec ce code ?)";
-  const line = `diagnostic frappe MP — bot du ticket : ${diag.botScope || "?"} ; frappe de ce membre : ${ago(diag.memberLastTypingAt)} ; ${bots}`;
-  const sig = line.replace(/il y a \d+ (s|min|h)/g, "").replace(/jamais/g, "j");
-  if (ticketDiagLog.get(ticketId) === sig) return;
-  ticketDiagLog.set(ticketId, sig);
-  console.log(`[tickets-live] ticket #${ticketId} : ${line}`);
-}
-
-/* ------------------------- Groupes locaux (visibilite des tickets) ------------------------- */
-// Une categorie (raison du ticket) cochee dans un groupe local devient reservee aux membres de ce(s)
-// groupe(s). Une categorie qu'aucun groupe ne reserve reste visible par tous les modos (droit
-// « Tickets » de rooky-tv), sans groupe. Le streamer, les admins (mot de passe ou rooky-tv) voient tout.
 
 function readJsonFile(file, fallback) {
   try {
@@ -5391,338 +4027,37 @@ function readJsonFile(file, fallback) {
   }
 }
 
+// Anciens groupes locaux (qui voit quelle categorie de tickets). Fichier absent = aucun groupe ;
+// fichier illisible = erreur, jamais « aucun groupe » (des categories reservees deviendraient visibles).
 function readModoGroups() {
-  const raw = readJsonFile(MODO_GROUPS_FILE(), []);
-  return (Array.isArray(raw) ? raw : []).map((g) => ({
-    id: String(g?.id || ""),
-    name: String(g?.name || "Groupe"),
-    reasons: Array.isArray(g?.reasons) ? g.reasons.map(String) : [],
-    members: Array.isArray(g?.members) ? g.members.map(String) : [],
-    everyone: g?.everyone === true,
-    // Role Discord lie (facultatif) : l'avoir sur le serveur = membre du groupe. N'en donne aucun.
-    roles: Array.isArray(g?.roles) ? g.roles.map(String).filter((id) => /^\d{5,25}$/.test(id)) : []
-  })).filter((g) => g.id);
-}
-
-function writeModoGroups(groups) {
-  fs.mkdirSync(spaceDir(), { recursive: true });
-  fs.writeFileSync(MODO_GROUPS_FILE(), `${JSON.stringify(groups, null, 2)}\n`, "utf8");
-}
-
-function readModoUsers() {
-  const raw = readJsonFile(MODO_USERS_FILE(), []);
-  return Array.isArray(raw) ? raw.filter((u) => /^\d{5,25}$/.test(String(u?.id || ""))) : [];
-}
-
-function rememberModoUser(claims) {
-  if (!/^\d{5,25}$/.test(String(claims?.u || ""))) return;
-  const users = readModoUsers().filter((u) => u.id !== claims.u);
-  users.unshift({ id: claims.u, name: String(claims.n || "").slice(0, 60), role: claims.a ? "admin" : claims.r || "modo", lastAt: Date.now() });
+  let raw;
   try {
-    fs.mkdirSync(spaceDir(), { recursive: true });
-    fs.writeFileSync(MODO_USERS_FILE(), `${JSON.stringify(users.slice(0, 300), null, 2)}\n`, "utf8");
-  } catch {}
-}
-
-const ticketCategory = (ticket) => String(ticket?.reason || "").trim();
-
-function canSeeTicket(viewer, live, ticket, doc) {
-  if (viewer.admin || live?.seeAll) return true;
-  // Tickets d'une autre chaine (admin seulement) : hors des groupes locaux de ce site.
-  if (live?.ticketChannel && doc && live.ticketChannel !== doc.channel) return true;
-  const category = ticketCategory(ticket);
-  const groups = readModoGroups();
-  const owners = groups.filter((g) => g.reasons.includes(category));
-  if (!owners.length) return true;
-  const roles = Array.isArray(live?.userRoles) ? live.userRoles.map(String) : [];
-  return owners.some((g) => g.everyone || g.members.includes(String(viewer.u || "")) || g.roles.some((r) => roles.includes(r)));
-}
-
-function filterModoLive(live, viewer, doc) {
-  if (Array.isArray(live?.tickets)) live.tickets = live.tickets.filter((t) => canSeeTicket(viewer, live, t, doc));
-  return live;
-}
-
-// Personne connectee a l'administration : admin par Discord (avec son id) ou par mot de passe.
-function adminViewer(req, doc) {
-  const session = readModoSession(req, doc.channel);
-  if (session?.a === true) return { ...session, admin: true };
-  if (session && !isPasswordSession(req)) return session;
-  return { n: "Admin", r: "admin", admin: true, password: true };
-}
-
-function isPasswordSession(req) {
-  const signed = parseCookies(req.headers.cookie || "").session;
-  const token = signed ? verifyToken(signed) : "";
-  return Boolean(token && sessions.has(token));
-}
-
-// Pages Equipe et Groupes locaux : les modos peuvent consulter, mais seul le streamer/proprietaire
-// peut modifier ou supprimer. Les droits d'edition ne sont jamais eleves pour un simple modo.
-function teamAccess(req, doc) {
-  const session = readModoSession(req, doc.channel);
-  const canEdit = isPasswordSession(req) || session?.r === "streamer" || session?.st === true || (session?.a === true && session?.o === true);
-  const canView = canEdit || isAuthenticated(req) || session?.r === "modo";
-  return { canView, canEdit };
-}
-
-// Meme regle, completee en direct uniquement pour reconnaitre un streamer dont la session est
-// ancienne. Un modo reste toujours en lecture seule, meme si son appartenance est encore valide.
-async function teamAccessLive(req, doc) {
-  const access = teamAccess(req, doc);
-  if (access.canEdit || !access.canView) return access;
-  const session = readModoSession(req, doc.channel);
-  if (!session?.u) return access;
-  if (session.r === "modo") {
-    const verified = await modoApi(doc, adminViewer(req, doc), "rights").then(() => true).catch(() => false);
-    return verified ? { ...access, canEdit: false } : { canView: false, canEdit: false };
+    raw = fs.readFileSync(MODO_GROUPS_FILE(), "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
   }
-  const team = await modoApi(doc, adminViewer(req, doc), "team.list").catch(() => null);
-  return team?.streamer?.id && String(team.streamer.id) === String(session.u) ? { ...access, canEdit: true } : access;
+  const groups = JSON.parse(raw);
+  if (!Array.isArray(groups)) throw new Error("modo-groups.json illisible.");
+  return groups;
 }
 
-function renderAdminTickets(res, doc, viewer, meta, flash, canEdit = true, who = "admin") {
-  const groups = readModoGroups();
-  const users = readModoUsers();
-  const reasons = [...new Set([...(Array.isArray(meta.reasons) ? meta.reasons : []), ...groups.flatMap((g) => g.reasons)])];
-  const reasonLabel = (r) => (r ? escapeHtml(r) : "<em>Sans raison</em>");
-  const reservedBy = (r) => groups.filter((g) => g.reasons.includes(r)).map((g) => g.name);
-  const groupCards = groups
-    .map(
-      (g) => `<form method="post" class="card ag-card">
-        <input type="hidden" name="id" value="${escapeHtml(g.id)}" />
-        <div class="ag-head"><input type="text" name="name" value="${escapeHtml(g.name)}" maxlength="40" aria-label="Nom du groupe" /></div>
-        <div class="ag-cols">
-          <fieldset><legend>Categories reservees a ce groupe</legend>
-            ${
-              reasons.length
-                ? reasons.map((r) => `<label class="ag-check"><input type="checkbox" name="reason" value="${escapeHtml(r)}"${g.reasons.includes(r) ? " checked" : ""} /> ${reasonLabel(r)}</label>`).join("")
-                : `<p class="ag-hint">Aucune categorie connue : ajoute des raisons dans « Questions ticket » sur bot.rooky.fr.</p>`
-            }
-          </fieldset>
-          <fieldset><legend>Membres</legend>
-            <label class="ag-check"><input type="checkbox" name="everyone" value="1"${g.everyone ? " checked" : ""} /> <strong>Tout le monde</strong></label>
-            <p class="ag-hint">Donne l'accès aux catégories de ce groupe à tous les membres ayant accès aux tickets.</p>
-            <label class="ag-role"><span>Role Discord lie (facultatif)</span>
-              <select name="role">
-                <option value="">Aucun role : membres coches a la main</option>
-                ${(Array.isArray(meta.roles) ? meta.roles : [])
-                  .filter((r) => r.name !== "@everyone")
-                  .map((r) => `<option value="${escapeHtml(r.id)}"${g.roles.includes(String(r.id)) ? " selected" : ""}>@${escapeHtml(r.name)}</option>`)
-                  .join("")}
-                ${g.roles.length && !(meta.roles || []).some((r) => g.roles.includes(String(r.id))) ? `<option value="${escapeHtml(g.roles[0])}" selected>Role ${escapeHtml(g.roles[0])}</option>` : ""}
-              </select>
-            </label>
-            <p class="ag-hint">Avec un role : toute personne qui l'a sur le serveur fait partie du groupe (verifie a chaque visite). Etre dans le groupe ne donne aucun role Discord.</p>
-            ${
-              users.length
-                ? users.map((u) => `<label class="ag-check"><input type="checkbox" name="member" value="${escapeHtml(u.id)}"${g.members.includes(u.id) ? " checked" : ""} /> ${escapeHtml(u.name || u.id)} <small>${escapeHtml(u.role || "")}</small></label>`).join("")
-                : `<p class="ag-hint">Aucun modo connecte pour l'instant : ils apparaissent ici apres leur premier « Acces modo ».</p>`
-            }
-          </fieldset>
-        </div>
-        <div class="ag-actions"><button type="submit" name="action" value="save">Enregistrer</button><button type="submit" name="action" value="delete" class="secondary danger">Supprimer</button></div>
-      </form>`
-    )
-    .join("");
-  const summary = reasons.length
-    ? `<ul class="ag-summary">${reasons
-        .map((r) => {
-          const by = reservedBy(r);
-          return `<li>${reasonLabel(r)} — ${by.length ? `reservee a <strong>${by.map(escapeHtml).join(", ")}</strong>` : "visible par tous les modos"}</li>`;
-        })
-        .join("")}</ul>`
-    : "";
-  const content = `
-    <style>
-      .ag { display: grid; gap: 16px; }
-      .ag-card { display: grid; gap: 12px; }
-      .ag-head input { font-weight: 700; font-size: 1.05rem; }
-      .ag-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
-      .ag-cols fieldset { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; display: grid; gap: 6px; align-content: start; max-height: 320px; overflow-y: auto; }
-      .ag-cols legend { padding: 0 6px; font-weight: 600; font-size: 13px; color: var(--muted); }
-      .ag-check { display: flex; gap: 8px; align-items: center; font-size: 14px; }
-      .ag-check input { width: 18px; height: 18px; flex: 0 0 auto; margin: 0; }
-      .ag-check small { color: var(--muted); }
-      .ag-role { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
-      .ag-lock { border: 0; padding: 0; margin: 0; display: grid; gap: 16px; min-width: 0; }
-      .ag-hint { margin: 0; color: var(--muted); font-size: 13px; }
-      .ag-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-      .ag-add { display: flex; gap: 8px; flex-wrap: wrap; }
-      .ag-add input { flex: 1 1 220px; }
-      .ag-summary { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 14px; }
-    </style>
-    <main class="ag">
-      <section class="card">
-        <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center;">
-          <h1 style="margin:0;">Tickets · groupes locaux</h1>
-          
-        </div>
-        <p class="ag-hint" style="margin-top:8px;">Une categorie cochee dans un groupe est reservee a ses membres. Les categories qu'aucun groupe ne reserve restent visibles par tous les modos, sans groupe. Le streamer et les admins voient tout. Les droits « Tickets » de rooky-tv (voir / repondre) s'appliquent en plus.</p>
-        ${renderMessages(flash)}
-        ${meta.error ? `<div class="message error">rooky-tv : ${escapeHtml(meta.error)}</div>` : ""}
-        ${summary}
-        <p class="ag-hint" style="margin-top:8px;">Modos connectes (${users.length}) : ${users.length ? users.map((u) => escapeHtml(u.name || u.id)).join(", ") : "aucun pour l'instant — ils apparaissent apres leur premier « Acces modo »."}</p>
-      </section>
-      ${canEdit ? "" : `<div class="message error">Lecture seule : seul le streamer peut modifier ou supprimer les groupes locaux.</div>`}
-      <fieldset class="ag-lock"${canEdit ? "" : " disabled"}>
-      ${groupCards}
-      <form method="post" class="card ag-add">
-        <input type="text" name="name" maxlength="40" placeholder="Nom du nouveau groupe (ex. Collabs)" required />
-        <button type="submit" name="action" value="add">Creer le groupe</button>
-      </form>
-      </fieldset>
-    </main>`;
-  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-  res.end(renderPage("Groupes locaux", content, { wide: true, side: { who, active: "groups", logout: who === "admin" ? "/logout" : "/modo/logout" } }));
-}
-
-// Onglet Equipe : cartes (total, vus aujourd'hui, par role d'acces), recherche et tableau des membres
-// avec leurs groupes locaux (ajout de plusieurs / retrait). Les roles viennent toujours de rooky-tv.
-function renderAdminTeam(res, doc, team, flash, canEdit = true, who = "admin") {
-  const groups = readModoGroups();
-  const seen = new Map(readModoUsers().map((u) => [u.id, u]));
-  const roles = Array.isArray(team.roles) ? team.roles : [];
-  const accessRoles = Array.isArray(team.accessRoles) ? team.accessRoles : [];
-  const roleName = (id) => roles.find((r) => r.id === id)?.name || "";
-  const roleColor = (id) => {
-    const c = roles.find((r) => r.id === id)?.color || 0;
-    return c ? `#${c.toString(16).padStart(6, "0")}` : "";
-  };
-  // Membres : streamer, modos de rooky-tv, puis les personnes deja venues (admins...) hors equipe.
-  const people = [];
-  if (team.streamer?.id) people.push({ ...team.streamer, roles: [], kind: "Streamer" });
-  for (const m of team.members || []) if (!people.some((p) => p.id === m.id)) people.push({ ...m, kind: "Modo" });
-  for (const u of seen.values()) {
-    if (!people.some((p) => p.id === u.id)) people.push({ id: u.id, name: u.name, roles: [], kind: u.role === "admin" ? "Admin" : "Ancien modo" });
+// Envoie une seule fois a rooky-tv les groupes locaux et les dernieres visites (rooky-tv ne remplace
+// jamais des groupes deja la). Nouvelle liaison (autre cle) = nouvel envoi.
+async function sendModoGroups() {
+  const doc = readPlanning(planningSiteChannel());
+  if (!doc.channel || !doc.syncKey || !doc.program?.modoUrl) return;
+  const site = modoSiteId(doc.syncKey);
+  const sent = readJsonFile(MODO_GROUPS_SENT_FILE(), {});
+  if (sent.site === site && sent.channel === doc.channel) return;
+  try {
+    const users = readJsonFile(MODO_USERS_FILE(), []);
+    const result = await modoApi(doc, { admin: true, password: true }, "groups.import", { groups: readModoGroups(), users: Array.isArray(users) ? users : [] });
+    fs.writeFileSync(MODO_GROUPS_SENT_FILE(), `${JSON.stringify({ site, channel: doc.channel, at: Date.now() })}\n`, "utf8");
+    console.log(`[tickets] groupes locaux de #${doc.channel} : ${result.imported ? `${result.count} envoye(s) a rooky-tv` : "deja sur rooky-tv"}`);
+  } catch (error) {
+    console.error(`[tickets] envoi des groupes locaux de #${doc.channel} a rooky-tv : ${error.message}`);
   }
-  for (const p of people) p.name = p.name || seen.get(p.id)?.name || p.id;
-  people.sort((a, b) => (a.kind === "Streamer" ? -1 : b.kind === "Streamer" ? 1 : String(a.name).localeCompare(String(b.name), "fr")));
-
-  const dayMs = 86400000;
-  const activity = (id) => {
-    const at = seen.get(id)?.lastAt;
-    if (!at) return { label: "Jamais venu", cls: "off" };
-    const days = Math.floor((Date.now() - at) / dayMs);
-    return days <= 0 ? { label: "Aujourd'hui", cls: "on" } : { label: `${days} jour${days > 1 ? "s" : ""}`, cls: days <= 7 ? "mid" : "off" };
-  };
-  const groupsOf = (p) => groups.filter((g) => g.members.includes(p.id) || g.roles.some((r) => (p.roles || []).includes(r)));
-  const cards = [
-    { label: "Total", value: people.length, icon: "\ud83d\udc65" },
-    { label: "Vus aujourd'hui", value: people.filter((p) => activity(p.id).cls === "on").length, icon: "\u2705" },
-    { label: "Modos", value: people.filter((p) => p.kind === "Modo").length, icon: "\ud83d\udee1\ufe0f" },
-    ...accessRoles.map((r) => ({ label: `@${r.name}`, value: people.filter((p) => (p.roles || []).includes(r.id)).length, icon: r.kind === "site" ? "\ud83c\udf10" : "\ud83d\udd11" })),
-    { label: "Groupes locaux", value: groups.length, icon: "\ud83d\uddc2\ufe0f" }
-  ];
-  const rows = people
-    .map((p) => {
-      const act = activity(p.id);
-      const visible = (p.roles || []).filter((r) => accessRoles.some((a) => a.id === r) || groups.some((g) => g.roles.includes(r)));
-      const mine = groupsOf(p);
-      const chips = mine
-        .map((g) => {
-          const viaRole = !g.members.includes(p.id);
-          return viaRole
-            ? `<span class="tm-chip role" title="Par le role @${escapeHtml(roleName(g.roles[0]))}">${escapeHtml(g.name)}</span>`
-            : canEdit
-              ? `<form method="post" class="tm-chip-form"><input type="hidden" name="member" value="${escapeHtml(p.id)}" /><input type="hidden" name="group" value="${escapeHtml(g.id)}" /><span class="tm-chip">${escapeHtml(g.name)}<button type="submit" name="action" value="remove" aria-label="Retirer de ${escapeHtml(g.name)}">\u00d7</button></span></form>`
-              : `<span class="tm-chip" style="padding-right:9px;">${escapeHtml(g.name)}</span>`;
-        })
-        .join("");
-      // Liste deroulante des groupes dont la personne ne fait pas encore partie : choisir = ajouter.
-      const available = groups.filter((g) => !mine.includes(g));
-      const picker = available.length
-        ? `<form method="post" class="tm-add"><input type="hidden" name="member" value="${escapeHtml(p.id)}" /><input type="hidden" name="action" value="add" />
-            <select name="group" class="tm-add-select" aria-label="Ajouter ${escapeHtml(p.name)} a un groupe" onchange="if (this.value) this.form.submit()">
-              <option value="">+ Ajouter un groupe…</option>
-              ${available.map((g) => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.name)}</option>`).join("")}
-            </select>
-            <noscript><button type="submit">Ajouter</button></noscript>
-          </form>`
-        : "";
-      return `<tr id="m-${escapeHtml(p.id)}" data-search="${escapeHtml(`${p.name} ${p.id}`.toLowerCase())}">
-        <td><div class="tm-name">${escapeHtml(p.name)}</div><div class="tm-id">${escapeHtml(p.id)}</div></td>
-        <td><span class="tm-kind ${p.kind === "Streamer" ? "st" : p.kind === "Admin" ? "ad" : ""}">${escapeHtml(p.kind)}</span></td>
-        <td>${visible.length ? visible.map((r) => `<span class="tm-role" style="${roleColor(r) ? `border-color:${roleColor(r)};color:${roleColor(r)}` : ""}">@${escapeHtml(roleName(r) || r)}</span>`).join("") : `<span class="tm-none">\u2014</span>`}</td>
-        <td><div class="tm-groups">${p.kind === "Streamer" ? `<span class="tm-none">voit tout</span>` : `${chips || `<span class="tm-none">\u2014</span>`}${canEdit ? picker : ""}`}</div></td>
-        <td>${seen.get(p.id)?.lastAt ? escapeHtml(new Date(seen.get(p.id).lastAt).toLocaleDateString("fr-FR", { timeZone: PLANNING_PARIS })) : "\u2014"}</td>
-        <td><span class="tm-act ${act.cls}">${act.label}</span></td>
-      </tr>`;
-    })
-    .join("");
-  const content = `
-    <style>
-      .tm { display: grid; grid-template-rows: auto auto auto auto minmax(260px, 1fr) auto; gap: 16px; min-height: calc(100vh - 68px); }
-      .tm-top { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; align-items: center; }
-      .tm-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
-      .tm-card { display: flex; gap: 12px; align-items: center; padding: 14px 16px; border-radius: 14px; border: 1px solid var(--line); background: rgba(22, 25, 34, 0.92); }
-      .tm-card:first-child { border-color: rgba(124, 92, 255, 0.6); }
-      .tm-card-icon { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; background: rgba(255, 255, 255, 0.06); font-size: 18px; flex: 0 0 auto; }
-      .tm-card small { display: block; font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .tm-card strong { font-size: 1.6rem; line-height: 1.1; }
-      .tm-search { width: 100%; box-sizing: border-box; }
-      .tm-wrap { min-height: 260px; height: 100%; overflow: visible; border: 1px solid var(--line); border-radius: 14px; background: rgba(14, 16, 23, 0.62); }
-      .tm-table { width: 100%; border-collapse: collapse; min-width: 820px; }
-      .tm-table th { position: sticky; top: 0; z-index: 2; text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 10px 14px; border-bottom: 1px solid var(--line); background: #10131b; }
-      .tm-table td { padding: 10px 14px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); vertical-align: middle; font-size: 14px; }
-      .tm-table tr:target td { background: rgba(124, 92, 255, 0.1); }
-      .tm-name { font-weight: 600; color: #8ab4ff; }
-      .tm-id { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); }
-      .tm-kind { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.07); }
-      .tm-kind.st { background: rgba(254, 231, 92, 0.15); color: #fee75c; }
-      .tm-kind.ad { background: rgba(240, 85, 95, 0.15); color: #ff8a92; }
-      .tm-role { display: inline-block; margin: 2px 4px 2px 0; font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); }
-      .tm-groups { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-      .tm-chip-form { display: inline; margin: 0; }
-      .tm-chip { display: inline-flex; gap: 4px; align-items: center; font-size: 12px; padding: 2px 4px 2px 9px; border-radius: 6px; background: rgba(124, 92, 255, 0.22); color: #c9bcff; }
-      .tm-chip.role { padding-right: 9px; background: rgba(69, 224, 210, 0.14); color: #45e0d2; }
-      .tm-chip button { all: unset; cursor: pointer; padding: 0 4px; border-radius: 4px; font-size: 14px; line-height: 1; }
-      .tm-chip button:hover { background: rgba(255, 255, 255, 0.15); }
-      .tm-add { display: inline; margin: 0; }
-      .tm-add-select { width: auto; max-width: 190px; margin: 0; padding: 3px 26px 3px 9px; font-size: 12px; border-radius: 6px; border: 1px dashed var(--line); background-color: transparent; color: var(--muted); cursor: pointer; }
-      .tm-add-select:hover, .tm-add-select:focus { border-style: solid; border-color: #7c5cff; color: #c9bcff; }
-      .tm-add-select option { background: #151821; color: #e8eaf0; }
-      .tm-none { color: var(--muted); }
-      .tm-act { font-size: 12px; padding: 3px 8px; border-radius: 6px; }
-      .tm-act.on { background: rgba(87, 242, 135, 0.15); color: #57f287; }
-      .tm-act.mid { background: rgba(254, 231, 92, 0.12); color: #fee75c; }
-      .tm-act.off { background: rgba(255, 255, 255, 0.06); color: var(--muted); }
-      @media (max-width: 860px) {
-        .tm { min-height: calc(100vh - 92px); }
-        .tm-wrap { overflow-x: auto; overflow-y: visible; }
-      }
-    </style>
-    <main class="tm">
-      <div class="tm-top">
-        <h1 style="margin:0;">Equipe${doc.channel ? ` \u00b7 #${escapeHtml(doc.channel)}` : ""}</h1>
-
-      </div>
-      ${renderMessages(flash)}
-      ${team.error ? `<div class="message error">rooky-tv : ${escapeHtml(team.error)}</div>` : ""}
-      ${canEdit ? "" : `<div class="message error">Lecture seule : seul le streamer peut modifier ou supprimer les groupes locaux.</div>`}
-      <section class="tm-cards">${cards.map((c) => `<div class="tm-card"><span class="tm-card-icon">${c.icon}</span><div><small>${escapeHtml(c.label)}</small><strong>${c.value}</strong></div></div>`).join("")}</section>
-      <input type="search" class="tm-search" placeholder="Rechercher par nom ou identifiant..." aria-label="Rechercher un membre" />
-      <div class="tm-wrap"><table class="tm-table">
-        <thead><tr><th>Nom</th><th>Statut</th><th>Roles Discord</th><th>Groupes locaux</th><th>Derniere visite</th><th>Activite (site)</th></tr></thead>
-        <tbody>${rows || `<tr><td colspan="6" class="tm-none">Personne pour l'instant.</td></tr>`}</tbody>
-      </table></div>
-      <p class="md-hint" style="color:var(--muted);font-size:13px;margin:0;">Roles et equipe lus sur rooky-tv. Une pastille turquoise vient d'un role Discord lie au groupe (a changer sur Discord / rooky-tv) ; les autres se retirent avec \u00d7. « Ajouter un groupe » pour en ajouter un. Creer ou supprimer un groupe : Groupes locaux.</p>
-    </main>
-    <script>
-      (() => {
-        const input = document.querySelector(".tm-search");
-        const rows = [...document.querySelectorAll(".tm-table tbody tr[data-search]")];
-        input.addEventListener("input", () => {
-          const q = input.value.trim().toLowerCase();
-          rows.forEach((row) => { row.hidden = q && !row.dataset.search.includes(q); });
-        });
-        document.addEventListener("keydown", (event) => {
-          if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") { event.preventDefault(); input.focus(); }
-        });
-      })();
-    </script>`;
-  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-  res.end(renderPage("Equipe", content, { wide: true, side: { who, active: "team", logout: who === "admin" ? "/logout" : "/modo/logout" } }));
 }
 
 function renderDocumentation(res, who, logout) {
@@ -5735,7 +4070,7 @@ function renderDocumentation(res, who, logout) {
   const parts = [
     section("\ud83d\udd11", "Se connecter", [
       "<strong>Acces modo</strong> (page de connexion) : connexion avec ton compte Discord par rooky-tv. Il faut faire partie de l'equipe de la chaine.",
-      "La session dure 12 h. Tes droits viennent des groupes d'acces du planning sur rooky-tv (voir / modifier par activite, et « Tickets »).",
+      "La session dure 12 h. Tes droits viennent des groupes d'acces du planning sur rooky-tv (voir / modifier par activite).",
       ...(who === "admin" ? ["Le mot de passe du site reste possible. Le proprietaire et les admins de rooky-tv connectes par Discord ont aussi l'administration."] : [])
     ]),
     section("\ud83d\udcc5", "Planning", [
@@ -5745,29 +4080,14 @@ function renderDocumentation(res, who, logout) {
       ...(lead ? ["Streamer / admins : boutons Ajouter / Refuser directement sur chaque suggestion (aussi sur rooky-tv, page Planning)."] : [])
     ]),
     section("\ud83c\udfab", "Tickets", [
-      "Les membres ouvrent leur ticket sur Discord et ecrivent au bot en MP ; tu lis et reponds ici. Tes reponses leur arrivent en MP, signees « l'equipe ».",
-      "Liste a gauche (Ouverts / Fermes, nouveaux messages en premier), conversation a droite. La page se met a jour toute seule.",
-      "<strong>Fermer / Rouvrir</strong> en haut du ticket. <strong>Bannir des tickets</strong> : inscrit au casier du membre (meme ban que sur Discord) et ferme le ticket.",
-      "Certaines categories peuvent etre reservees a des groupes locaux : un ticket que tu ne vois pas ne t'est pas destine.",
-      ...(lead ? ["<strong>Proposer des creneaux</strong> : tes streams de la semaine (et une autre date) ; l'invite choisit en MP le titre et son heure (dans le creneau que tu fixes). <strong>Valider</strong> change le programme de ce stream sans le nom de l'invite et le previent en MP."] : [])
+      "Les tickets, l'equipe et les groupes locaux sont maintenant sur rooky-tv, page <strong>Tickets</strong>."
     ]),
-    ...(lead
-      ? [
-          section("\ud83d\udc65", "Equipe et groupes locaux", [
-            "<strong>Equipe</strong> : membres de la chaine (lus sur rooky-tv), leurs roles d'acces, leur derniere visite et leurs groupes locaux (liste « Ajouter un groupe », × pour retirer).",
-            "<strong>Groupes locaux</strong> : une categorie de ticket cochee dans un groupe est reservee a ses membres ; les autres categories restent visibles par tous les modos.",
-            "Un groupe peut etre lie a un role Discord : l'avoir sur le serveur suffit (verifie par rooky-tv). Le groupe ne donne aucun role.",
-            "Le streamer et les moderateurs actuels peuvent modifier les groupes locaux."
-          ])
-        ]
-      : []),
     ...(who === "admin"
       ? [
           section("\u2699\ufe0f", "Administration du site", [
             "<strong>Redirections</strong>, <strong>Statistiques</strong>, <strong>Personnalisation</strong>, <strong>Monitoring</strong> : les liens et la page d'accueil du site.",
             "<strong>Planning</strong> : chaine du site, code de liaison a coller dans rooky-tv (Programme > Sites redirection) et image du programme sur Discord.",
-            "<strong>Mon setup</strong> : telecharge le script, lance-le sur ton PC, clique « Copier le resultat » et colle le texte : ton materiel s'affiche sur la page publique /setup.",
-            "Le menu de chaine des tickets n'apparait que pour le proprietaire de rooky-tv."
+            "<strong>Mon setup</strong> : telecharge le script, lance-le sur ton PC, clique « Copier le resultat » et colle le texte : ton materiel s'affiche sur la page publique /setup."
           ])
         ]
       : [])
@@ -6499,6 +4819,18 @@ function queuePlanningImage(mode = "auto", options = {}) {
   return run;
 }
 
+// Anciens groupes locaux pas encore arrives sur rooky-tv : copie a importer a la main.
+function renderModoGroupsCard(doc) {
+  const sent = readJsonFile(MODO_GROUPS_SENT_FILE(), {});
+  if (!fs.existsSync(MODO_GROUPS_FILE()) || (doc.syncKey && sent.site === modoSiteId(doc.syncKey) && sent.channel === doc.channel)) return "";
+  return `
+    <section class="card">
+      <h2>Groupes locaux des tickets</h2>
+      <p class="planning-hint">Les tickets sont maintenant sur rooky-tv. Tes groupes locaux y partent tout seuls des que ce site est relie (essai toutes les 10 minutes). Si ca ne marche pas : telecharge-les ici, puis importe le fichier sur rooky-tv, page Tickets &rarr; Groupes locaux.</p>
+      <p style="margin:12px 0 0;"><a class="link-button secondary" href="/admin/groupes-tickets.json">Telecharger mes groupes</a></p>
+    </section>`;
+}
+
 function renderPlanning(res, doc, flash, origin) {
   const messages = renderMessages(flash);
   const code = doc.channel && doc.syncKey ? `${origin}/api/planning/sync#${doc.syncKey}` : "";
@@ -6536,6 +4868,7 @@ function renderPlanning(res, doc, flash, origin) {
         <li>Le programme s'affiche sur <a href="/planning" target="_blank" rel="noreferrer">/planning</a> et se met a jour a chaque changement sur rooky-tv.</li>
       </ol>
     </section>
+    ${renderModoGroupsCard(doc)}
     <form method="post" action="/admin/planning" class="card">
       <h2>Liaison</h2>
       <div class="form-grid">
@@ -7787,26 +6120,12 @@ function renderTikTokExport(res, flash = {}) {
 }
 
 // Menu lateral selon la personne connectee : side = { who: "admin" | "streamer" | "modo", active,
-// unread, canTickets, logout }. Un element avec sous-menu ouvre un panneau juste a cote.
+// logout }.
 function renderSideNav(side) {
   const config = getSiteConfig();
   const a = side.active || "";
-  const tickets = side.canTickets !== false;
-  const unread = Number(side.unread) || 0;
   const link = (key, href, ico, label, extra = "") =>
     `<div class="side-item"><a class="side-link${a === key ? " on" : ""}" href="${href}"${extra}><span class="side-ico">${ico}</span>${label}</a></div>`;
-  const sub = (key, href, ico, label, items, badge = 0, ownOnly = false) =>
-    `<div class="side-item has-sub"><a class="side-link${a === key || (!ownOnly && items.some((i) => i.key === a)) ? " on" : ""}" href="${href}"><span class="side-ico">${ico}</span>${label}${
-      badge ? `<span class="side-count">${badge}</span>` : ""
-    }<span class="side-chev">\u203a</span></a>
-      <div class="side-fly" role="menu"><div class="side-fly-title">${label}</div>${items
-        .map((i) => `<a role="menuitem" href="${i.href}" class="${i.key === a ? "on" : ""}">${i.label}</a>`)
-        .join("")}</div></div>`;
-  // Groupes locaux : sous Equipe seulement (admins, proprietaire, streamer du site).
-  const ticketItems = [
-    { key: "tickets", href: "/modo/tickets", label: "Ouverts" },
-    { key: "tickets-closed", href: "/modo/tickets?vue=fermes", label: "Fermes" }
-  ];
   const parts = [];
   if (side.who === "admin") {
     parts.push(`<div class="side-label">Site</div>`);
@@ -7821,20 +6140,7 @@ function renderSideNav(side) {
     parts.push(link("admin-setup", "/admin/setup", "\ud83d\udda5\ufe0f", "Mon setup"));
     parts.push(`<div class="side-sep"></div><div class="side-label">Equipe</div>`);
   }
-  if (side.who === "admin" || side.who === "streamer") {
-    parts.push(sub("modo", "/modo", "\ud83d\udee1\ufe0f", "Espace modo", [
-      { key: "modo", href: "/modo", label: "Planning" },
-      ...(tickets ? [{ key: "tickets", href: "/modo/tickets", label: "Tickets" }] : [])
-    ], 0, true));
-    if (tickets) parts.push(sub("tickets", "/modo/tickets", "\ud83c\udfab", "Tickets", ticketItems, unread));
-    parts.push(sub("team", "/admin/equipe", "\ud83d\udc65", "Equipe", [
-      { key: "team", href: "/admin/equipe", label: "Membres" },
-      { key: "groups", href: "/admin/tickets", label: "Groupes locaux" }
-    ]));
-  } else {
-    parts.push(link("modo", "/modo", "\ud83d\udcc5", "Planning"));
-    if (tickets) parts.push(sub("tickets", "/modo/tickets", "\ud83c\udfab", "Tickets", ticketItems, unread));
-  }
+  parts.push(side.who === "modo" ? link("modo", "/modo", "\ud83d\udcc5", "Planning") : link("modo", "/modo", "\ud83d\udee1\ufe0f", "Espace modo"));
   return `<aside class="side" aria-label="Menu">
     <a class="side-brand" href="${side.who === "admin" ? "/admin" : "/modo"}">${config.logoUrl ? `<img src="${escapeHtml(config.logoUrl)}" alt="" />` : ""}<span>${escapeHtml(config.title)}</span></a>
     ${parts.join("")}
@@ -7881,7 +6187,7 @@ function renderPage(title, content, { wide = false, side = null } = {}) {
         .shell-wide {
           width: min(1400px, calc(100% - 48px));
         }
-        /* Menu lateral (administration, espace modo) ; sous-menu en panneau juste a cote. */
+        /* Menu lateral (administration, espace modo) . */
         .app { display: grid; grid-template-columns: 236px minmax(0, 1fr); min-height: 100vh; }
         .app-main { width: auto; margin: 28px 28px 40px; min-width: 0; }
         .side { position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 4px; padding: 18px 12px; border-right: 1px solid var(--line); background: rgba(12, 14, 20, 0.92); z-index: 20; }
@@ -7894,22 +6200,12 @@ function renderPage(title, content, { wide = false, side = null } = {}) {
         .side-link:hover, .side-item:focus-within > .side-link { background: rgba(255, 255, 255, 0.05); }
         .side-link.on { background: rgba(109, 94, 247, 0.18); color: #b9b0ff; border-left-color: var(--accent); }
         .side-ico { width: 20px; text-align: center; flex: 0 0 auto; }
-        .side-chev { margin-left: auto; color: var(--muted); font-size: 13px; }
-        .side-count { margin-left: auto; min-width: 20px; padding: 0 6px; border-radius: 999px; background: #ff6b87; color: #fff; font-size: 12px; text-align: center; }
-        .side-count + .side-chev { margin-left: 6px; }
-        .side-fly { display: none; position: absolute; left: calc(100% + 10px); top: -6px; min-width: 220px; padding: 10px; border-radius: 14px; border: 1px solid var(--line); background: #151821; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5); }
-        .side-fly::before { content: ""; position: absolute; left: -12px; top: 0; width: 12px; height: 100%; }
-        .side-item.has-sub:hover > .side-fly, .side-item.has-sub:focus-within > .side-fly { display: grid; gap: 2px; }
-        .side-fly-title { padding: 4px 10px 8px; margin-bottom: 4px; border-bottom: 1px solid var(--line); color: #b9b0ff; font-weight: 700; font-size: 14px; }
-        .side-fly a { padding: 8px 10px; border-radius: 8px; color: var(--ink); text-decoration: none; font-size: 14px; border-left: 2px solid var(--line); margin-left: 6px; }
-        .side-fly a:hover { background: rgba(255, 255, 255, 0.06); }
-        .side-fly a.on { background: rgba(109, 94, 247, 0.18); border-left-color: var(--accent); }
         .side-foot { margin-top: auto; }
         @media (max-width: 860px) {
           .app { grid-template-columns: 1fr; }
           .side { position: sticky; height: auto; flex-direction: row; align-items: center; overflow-x: auto; padding: 8px 10px; border-right: 0; border-bottom: 1px solid var(--line); gap: 2px; }
           .side-brand { padding: 0 8px 0 0; }
-          .side-brand span, .side-label, .side-sep, .side-chev, .side-fly { display: none !important; }
+          .side-brand span, .side-label, .side-sep { display: none !important; }
           .side-link { white-space: nowrap; padding: 8px 10px; border-left: 0; }
           .side-foot { margin-top: 0; }
           .app-main { margin: 18px 16px 32px; }
