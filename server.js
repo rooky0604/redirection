@@ -390,7 +390,7 @@ const handleRequest = async (req, res) => {
       res.writeHead(301, {
         Location: resolvedTarget,
         "Cache-Control": "no-store",
-        ...(item.seoHidden ? { "X-Robots-Tag": "noindex, nofollow" } : {})
+        ...(!isReferenced(item) ? { "X-Robots-Tag": "noindex, nofollow" } : {})
       });
       res.end();
       if (!isPrefetchRequest(req)) {
@@ -575,7 +575,8 @@ const handleRequest = async (req, res) => {
         }
 
         const groupOrder = getSiteConfig().groupOrder.map((name) => (name === oldName ? newName : name));
-        writeSiteConfig({ groupOrder });
+        const seoGroups = [...new Set(getSiteConfig().seoGroups.map((name) => (name === oldName ? newName : name)))];
+        writeSiteConfig({ groupOrder, seoGroups });
       }
 
       redirect(res, "/admin/site?success=Groupe%20renomme");
@@ -931,7 +932,8 @@ const handleRequest = async (req, res) => {
         updatedAt: new Date().toISOString(),
         adminLabel: (form.adminLabel || "").trim(),
         public: form.public === "on",
-        seoHidden: form.seoVisible !== "on",
+        // Vide : le lien suit le reglage de sa categorie.
+        seo: ["on", "off"].includes(form.seo) ? form.seo : "",
         publicLabel: (form.publicLabel || "").trim(),
         group: (form.groupNew || "").trim() || (form.groupSelect || "").trim(),
         useFinalLink,
@@ -953,6 +955,32 @@ const handleRequest = async (req, res) => {
         buildAdminRedirectUrl({
           success: originalSource ? "Redirection modifiee" : "Redirection enregistree",
           tab
+        })
+      );
+      return;
+    }
+
+    // Referencement d'une categorie entiere : tous ses liens, y compris les futurs, suivent ce choix.
+    if (pathname === "/admin/redirects/group-seo" && method === "POST") {
+      if (!isAuthenticated(req)) {
+        redirect(res, "/login");
+        return;
+      }
+
+      const form = await parseForm(req);
+      const group = (form.group || "").trim();
+      const enabled = form.seo === "on";
+      const seoGroups = getSiteConfig().seoGroups.filter((name) => name !== group);
+      if (enabled) {
+        seoGroups.push(group);
+      }
+      writeSiteConfig({ seoGroups });
+      writeRedirects(readRedirects().map((item) => ((item.group || "").trim() === group ? { ...item, seo: "" } : item)));
+      redirect(
+        res,
+        buildAdminRedirectUrl({
+          success: enabled ? "Categorie referencee (Google et IA)" : "Categorie non referencee (Google et IA)",
+          tab: (form.tab || "").trim()
         })
       );
       return;
@@ -1433,6 +1461,8 @@ function getSiteConfig() {
     faviconUrl: String(config.faviconUrl || "").trim(),
     contactEmail: isValidContactEmail(config.contactEmail) ? String(config.contactEmail).trim() : "",
     hiddenChannels: Array.isArray(config.hiddenChannels) ? config.hiddenChannels.filter((v) => typeof v === "string") : [],
+    // Categories referencees par Google et les IA ("" : liens sans groupe). Aucune par defaut.
+    seoGroups: Array.isArray(config.seoGroups) ? config.seoGroups.filter((v) => typeof v === "string") : [],
     groupOrder: Array.isArray(config.groupOrder) ? config.groupOrder.filter((v) => typeof v === "string") : []
   };
 }
@@ -2425,7 +2455,7 @@ function renderAdmin(res, redirects, flash, editingRedirect = null, activeTab = 
       <td><code>${escapeHtml(item.source)}</code></td>
       <td>${renderTargetCell(item.target)}</td>
       <td>${isPubliclyVisible(item) ? "Oui" : "Non"}</td>
-      <td>${isPubliclyVisible(item) ? (item.seoHidden ? "Non" : "Oui") : "—"}</td>
+      <td>${isPubliclyVisible(item) ? (isReferenced(item) ? "Oui" : "Non") : "—"}</td>
       <td class="actions-cell">
         <form method="post" action="/admin/redirects/move">
           <input type="hidden" name="source" value="${escapeHtml(item.source)}" />
@@ -2469,6 +2499,18 @@ function renderAdmin(res, redirects, flash, editingRedirect = null, activeTab = 
     </div>
   `;
 
+  const renderGroupSeo = (group, tabLabel) => {
+    const enabled = getSiteConfig().seoGroups.includes(group);
+    return `
+    <form method="post" action="/admin/redirects/group-seo" style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-bottom:14px;">
+      <input type="hidden" name="group" value="${escapeHtml(group)}" />
+      <input type="hidden" name="tab" value="${escapeHtml(tabLabel)}" />
+      <input type="hidden" name="seo" value="${enabled ? "off" : "on"}" />
+      <span>Référencement Google / IA de toute la catégorie : <strong>${enabled ? "activé" : "désactivé"}</strong></span>
+      <button type="submit" class="secondary" title="S'applique à tous les liens de la catégorie, même ceux réglés un par un, et aux prochains">${enabled ? "Désactiver" : "Activer"} pour toute la catégorie</button>
+    </form>`;
+  };
+
   const groupSections = (() => {
     if (!redirects.length) {
       return `<section class="card"><p>Aucune redirection enregistree.</p></section>`;
@@ -2486,7 +2528,7 @@ function renderAdmin(res, redirects, flash, editingRedirect = null, activeTab = 
     }
 
     if (order.length <= 1) {
-      return `<section class="card group-card">${renderGroupTable(redirects, "")}</section>`;
+      return `<section class="card group-card">${renderGroupSeo(order[0], "")}${renderGroupTable(redirects, "")}</section>`;
     }
 
     const orderedKeys = applyGroupOrder(order, getSiteConfig().groupOrder);
@@ -2494,7 +2536,7 @@ function renderAdmin(res, redirects, flash, editingRedirect = null, activeTab = 
       const label = key ? key : "Sans groupe";
       return {
         label,
-        content: renderGroupTable(byGroup.get(key), label)
+        content: renderGroupSeo(key, label) + renderGroupTable(byGroup.get(key), label)
       };
     });
 
@@ -2554,12 +2596,13 @@ function renderAdmin(res, redirects, flash, editingRedirect = null, activeTab = 
           </span>
           <span><strong>Afficher sur la page d'accueil</strong><br />Les visiteurs voient ce lien.</span>
         </label>
-        <label class="checkbox-label">
-          <span class="switch">
-            <input type="checkbox" name="seoVisible" ${editingRedirect && editingRedirect.seoHidden ? "" : "checked"} />
-            <span class="switch-track"><span class="switch-thumb"></span></span>
-          </span>
-          <span><strong>Référencer ce lien (Google et IA)</strong><br />Désactivé : le lien reste sur la page d'accueil, mais il n'est pas signalé à Google ni aux IA. Sans effet si le lien n'est pas affiché sur l'accueil.</span>
+        <label>
+          <span><strong>Référencer ce lien (Google et IA)</strong></span>
+          <select name="seo">
+            <option value="">Comme sa catégorie (désactivé de base)</option>
+            <option value="on" ${editingRedirect?.seo === "on" ? "selected" : ""}>Oui</option>
+            <option value="off" ${editingRedirect?.seo === "off" ? "selected" : ""}>Non : sur la page d'accueil seulement</option>
+          </select>
         </label>
         <label class="checkbox-label">
           <span class="switch">
@@ -2746,7 +2789,7 @@ function renderSiteSettings(res, flash, siteConfig, redirects = []) {
     ? `
       <section class="card">
         <h2>Chaines mises en avant</h2>
-        <p>Les chaines cochees sont affichees en grand en haut de la page d'accueil et declarees a Google comme tes chaines officielles. Decoche celles qui ne sont pas a toi (amis, partenaires) : elles restent dans leur onglet.</p>
+        <p>Les chaines cochees sont affichees en grand en haut de la page d'accueil et declarees a Google comme tes chaines officielles si leur lien est reference (page Redirections). Decoche celles qui ne sont pas a toi (amis, partenaires) : elles restent dans leur onglet.</p>
         <form method="post" action="/admin/site/channels" class="form-grid">
           ${channels
             .map(
@@ -5806,15 +5849,20 @@ function channelUrlOf(target) {
   return isChannel ? `https://www.${host}${route}`.replace("www.kick.com", "kick.com") : "";
 }
 
+// Lien signale a Google et aux IA : son propre reglage, sinon celui de sa categorie (non par defaut).
+function isReferenced(item, seoGroups = getSiteConfig().seoGroups) {
+  return item.seo === "on" || (item.seo !== "off" && seoGroups.includes((item.group || "").trim()));
+}
+
 function detectedChannels(redirects) {
-  return buildPublicLinks(redirects).filter((link) => link.channelUrl && !link.seoHidden);
+  return buildPublicLinks(redirects).filter((link) => link.channelUrl);
 }
 
 // Chaines mises en avant : celles des liens publics (sauf decochees dans Personnalisation), plus la
 // chaine Twitch du planning si aucun lien public n'y mene deja.
 function featuredChannels(publicLinks, siteConfig) {
   const all = publicLinks.filter((link) => link.channelUrl);
-  const featured = all.filter((link) => !link.seoHidden && !siteConfig.hiddenChannels.includes(link.source));
+  const featured = all.filter((link) => !siteConfig.hiddenChannels.includes(link.source));
   const channel = planningSiteChannel();
   const url = channel ? `https://www.twitch.tv/${channel}` : "";
   if (url && !all.some((link) => link.channelUrl.toLowerCase() === url.toLowerCase())) {
@@ -5832,9 +5880,9 @@ function renderChannelRow(link) {
   const name = link.platform.name;
   const label = link.label.toLowerCase().includes(name.toLowerCase()) ? link.label : `${link.label} sur ${name}`;
   return `
-    <a class="channel-row" href="${escapeHtml(link.href)}" target="_blank" rel="me noopener" style="background:${link.platform.gradient || link.platform.color}">
+    <a class="channel-row" href="${escapeHtml(link.href)}" target="_blank" rel="${link.seoHidden ? "nofollow noopener" : "me noopener"}" style="background:${link.platform.gradient || link.platform.color}">
       <span class="channel-icon" aria-hidden="true">${link.platform.icon}</span>
-      <span class="channel-text"><strong>${escapeHtml(label)}</strong>${detail ? `<small>${escapeHtml(detail)}</small>` : ""}</span>
+      <span class="channel-text"${link.seoHidden ? " data-nosnippet" : ""}><strong>${escapeHtml(label)}</strong>${detail ? `<small>${escapeHtml(detail)}</small>` : ""}</span>
       <span aria-hidden="true">&rsaquo;</span>
     </a>`;
 }
@@ -5848,6 +5896,7 @@ function decodeURIComponentSafe(value) {
 }
 
 function buildPublicLinks(redirects) {
+  const { seoGroups } = getSiteConfig();
   return redirects
     .filter(isPubliclyVisible)
     .map((item) => {
@@ -5862,7 +5911,7 @@ function buildPublicLinks(redirects) {
 
       return {
         source: item.source,
-        seoHidden: Boolean(item.seoHidden),
+        seoHidden: !isReferenced(item, seoGroups),
         channelUrl: channelUrlOf(resolvedTarget),
         href: `/go?to=${encodeURIComponent(item.source)}`,
         label: item.publicLabel || platform.name,
@@ -6111,7 +6160,7 @@ function shortText(value, max) {
 function renderLlms(res, origin) {
   const config = getSiteConfig();
   const links = buildPublicLinks(readRedirects());
-  const channels = featuredChannels(links, config);
+  const channels = featuredChannels(links, config).filter((link) => !link.seoHidden);
   const clean = (value) => value.replace(/\s+/g, " ").trim().replace(/[\\[\]<>*_#`]/g, "\\$&");
   const lines = [
     "# " + clean(config.title), "", "> " + clean(config.tagline), "",
@@ -6194,7 +6243,9 @@ function renderHome(res, redirects, origin) {
         ${channels.map(renderChannelRow).join("")}
       </nav>`
     : "";
-  const platformNames = [...new Set(channels.map((link) => link.platform.name))];
+  // Seules les chaines referencees sont declarees a Google ; les autres restent juste affichees.
+  const referenced = channels.filter((link) => !link.seoHidden);
+  const platformNames = [...new Set(referenced.map((link) => link.platform.name))];
   const platformText = new Intl.ListFormat("fr", { type: "conjunction" }).format(platformNames);
   const pageTitle = platformNames.length
     ? `${siteConfig.title} - ${platformText} : liens officiels`
@@ -6224,7 +6275,7 @@ function renderHome(res, redirects, origin) {
       url: `${origin}/`,
       description: siteConfig.about ? siteConfig.about.replace(/\s+/g, " ") : siteConfig.tagline,
       ...(siteConfig.logoUrl ? { image: siteConfig.logoUrl } : {}),
-      ...(channels.length ? { sameAs: [...new Set(channels.map((link) => link.channelUrl))] } : {})
+      ...(referenced.length ? { sameAs: [...new Set(referenced.map((link) => link.channelUrl))] } : {})
     }
   };
   const logoMarkup = siteConfig.logoUrl
