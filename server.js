@@ -481,12 +481,24 @@ const handleRequest = async (req, res) => {
         title: (form.title || "").trim(),
         badge: (form.badge || "").trim(),
         tagline: (form.tagline || "").trim(),
-        about: (form.about || "").replace(/\r\n?/g, "\n").trim().slice(0, ABOUT_MAX_LENGTH),
         logoUrl,
         faviconUrl,
         contactEmail
       });
       redirect(res, "/admin/site?success=Personnalisation%20enregistree");
+      return;
+    }
+
+    // Description de l'activite : encart a part, enregistre sans toucher aux autres reglages.
+    if (pathname === "/admin/site/about" && method === "POST") {
+      if (!isAuthenticated(req)) {
+        redirect(res, "/login");
+        return;
+      }
+
+      const about = ((await parseForm(req)).about || "").replace(/\r\n?/g, "\n").trim().slice(0, ABOUT_MAX_LENGTH);
+      writeSiteConfig({ about });
+      redirect(res, `/admin/site?success=${encodeURIComponent(about ? "Description publiée" : "Description retirée")}`);
       return;
     }
 
@@ -2815,6 +2827,18 @@ function renderSiteSettings(res, flash, siteConfig, redirects = []) {
     </header>
     ${messages}
     <section class="card">
+      <h2>Description de mon activité</h2>
+      <p>Affichée sur l'accueil et lue par Google et les IA. Écris à la troisième personne (« Rooky est… ») : qui tu es, tes jeux, tes horaires, où te suivre. Mets l'essentiel dans la première phrase.</p>
+      <form method="post" action="/admin/site/about" class="form-grid">
+        <label>
+          <span>Ton texte (${ABOUT_MAX_LENGTH} caractères maximum)</span>
+          <textarea name="about" rows="8" maxlength="${ABOUT_MAX_LENGTH}" spellcheck="true" lang="fr">
+${escapeHtml(siteConfig.about)}</textarea>
+        </label>
+        <div class="form-actions"><button type="submit">Publier</button></div>
+      </form>
+    </section>
+    <section class="card">
       <h2>Identite de la page</h2>
       <form method="post" action="/admin/site" class="form-grid">
         <label>
@@ -2836,10 +2860,6 @@ function renderSiteSettings(res, flash, siteConfig, redirects = []) {
         <label>
           <span>Texte de presentation</span>
           <input type="text" name="tagline" placeholder="Retrouvez ici tous mes liens et comptes officiels." value="${escapeHtml(siteConfig.tagline)}" />
-        </label>
-        <label>
-          <span>Description de mon activite (optionnel, affichee sur l'accueil et lue par Google et les IA)</span>
-          <textarea name="about" rows="7" maxlength="${ABOUT_MAX_LENGTH}" placeholder="Qui tu es, ce que tu fais, tes jeux, quand et ou te suivre. Mets l'essentiel dans la premiere phrase.">${escapeHtml(siteConfig.about)}</textarea>
         </label>
         <label>
           <span>Email de contact (optionnel, bouton « Me contacter » sur la page publique)</span>
