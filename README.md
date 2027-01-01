@@ -46,6 +46,16 @@ Image sur Discord : dans `/admin/planning`, collez le webhook d'un salon. Le pro
 
 "Nouveau code" invalide l'ancien (a recoller dans rooky-tv). Le programme recu est stocke dans `planning/<chaine>.json` du dossier `DATA_DIR`, la chaine du site dans `site-config.json`. Aucune variable d'environnement n'est necessaire.
 
+## Référencement (SEO)
+
+- **Mes chaînes** : les liens publics qui mènent à une chaîne Twitch, YouTube, TikTok ou Kick (pas une vidéo ni un clip) sont affichés en grand en haut de l'accueil. La chaîne Twitch du planning est ajoutée si aucun lien public n'y mène. `/admin/site` > « Chaînes mises en avant » permet de décocher celles qui ne sont pas à toi.
+- **Description de mon activité** (`/admin/site`, 1500 caractères max) : affichée en bas de l'accueil (« À propos ») et reprise dans la meta description, le JSON-LD et `/llms.txt`.
+- **Exclure un lien** : dans `/admin`, modifier le lien et cocher « Ne pas prendre en compte ce lien pour Google et les IA ». Il reste visible sur l'accueil, mais sort de `/llms.txt`, du JSON-LD et des chaînes mises en avant, et passe en `nofollow` / `data-nosnippet`. Un robot qui lit toute la page peut encore le voir : pour le cacher vraiment, décocher l'affichage public.
+- Accueil, `/planning` et `/setup` : description, adresse canonique et aperçu de partage (Open Graph). L'accueil déclare les chaînes mises en avant comme officielles (`rel="me"`, JSON-LD `ProfilePage` / `sameAs`).
+- `/robots.txt` et `/sitemap.xml` sont générés pour chaque domaine. Administration, connexion et erreurs sont en `noindex`.
+- Un espace avec plusieurs domaines utilise le premier comme adresse canonique (site principal : premier de `MAIN_SITE_HOSTS`).
+- Après déploiement : ajouter le site dans Google Search Console et y envoyer `/sitemap.xml`.
+
 ## Mon setup (page publique)
 
 - `/admin/setup` : bouton pour telecharger le script PowerShell `setup/Mon-Setup-Twitch.ps1` (servi tel quel sur `/setup/Mon-Setup-Twitch.ps1`), et juste dessous la ligne a coller dans PowerShell pour l'executer.

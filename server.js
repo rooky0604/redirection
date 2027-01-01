@@ -100,6 +100,13 @@ const handleRequest = async (req, res) => {
     const requestHost = normalizeHost(req.headers.host || "");
     const method = req.method || "GET";
 
+    // Servir les fichiers de découverte avant les redirections génériques.
+    if (method === "GET" || method === "HEAD") {
+      if (pathname === "/robots.txt") return renderRobots(res, siteOrigin(req));
+      if (pathname === "/sitemap.xml") return renderSitemap(res, siteOrigin(req));
+      if (pathname === "/llms.txt") return renderLlms(res, siteOrigin(req));
+    }
+
     if (pathname === "/login" && method === "GET") {
       return renderLogin(res, getFlashMessage(url));
     }
@@ -238,8 +245,8 @@ const handleRequest = async (req, res) => {
       return;
     }
 
-    if (pathname === "/planning" && method === "GET") {
-      return renderPublicPlanning(res, readPlanning(planningSiteChannel()));
+    if (pathname === "/planning" && (method === "GET" || method === "HEAD")) {
+      return renderPublicPlanning(res, readPlanning(planningSiteChannel()), siteOrigin(req));
     }
 
     // Documentation : ce que la personne connectee peut faire (admin, streamer ou modo).
@@ -380,7 +387,11 @@ const handleRequest = async (req, res) => {
         return;
       }
 
-      res.writeHead(301, { Location: resolvedTarget, "Cache-Control": "no-store" });
+      res.writeHead(301, {
+        Location: resolvedTarget,
+        "Cache-Control": "no-store",
+        ...(item.seoHidden ? { "X-Robots-Tag": "noindex, nofollow" } : {})
+      });
       res.end();
       if (!isPrefetchRequest(req)) {
         registerClick(item.source);
@@ -470,11 +481,28 @@ const handleRequest = async (req, res) => {
         title: (form.title || "").trim(),
         badge: (form.badge || "").trim(),
         tagline: (form.tagline || "").trim(),
+        about: (form.about || "").replace(/\r\n?/g, "\n").trim().slice(0, ABOUT_MAX_LENGTH),
         logoUrl,
         faviconUrl,
         contactEmail
       });
       redirect(res, "/admin/site?success=Personnalisation%20enregistree");
+      return;
+    }
+
+    // Chaines mises en avant sur l'accueil : seules les cases decochees sont retenues.
+    if (pathname === "/admin/site/channels" && method === "POST") {
+      if (!isAuthenticated(req)) {
+        redirect(res, "/login");
+        return;
+      }
+
+      const shown = (await parseFormParams(req)).getAll("channel");
+      const hiddenChannels = detectedChannels(readRedirects())
+        .map((link) => link.source)
+        .filter((source) => !shown.includes(source));
+      writeSiteConfig({ hiddenChannels });
+      redirect(res, "/admin/site?success=Chaines%20enregistrees");
       return;
     }
 
@@ -903,6 +931,7 @@ const handleRequest = async (req, res) => {
         updatedAt: new Date().toISOString(),
         adminLabel: (form.adminLabel || "").trim(),
         public: form.public === "on",
+        seoHidden: form.seoHidden === "on",
         publicLabel: (form.publicLabel || "").trim(),
         group: (form.groupNew || "").trim() || (form.groupSelect || "").trim(),
         useFinalLink,
@@ -1156,8 +1185,8 @@ const handleRequest = async (req, res) => {
 
     // Mon setup : page publique, script a telecharger (adresse du site remplie a la volee), admin.
     // /config : adresse courte de la page setup, a mettre telle quelle dans une commande !config.
-    if ((pathname === "/setup" || pathname === "/config") && method === "GET") {
-      return renderPublicSetup(res, readSetup());
+    if ((pathname === "/setup" || pathname === "/config") && (method === "GET" || method === "HEAD")) {
+      return renderPublicSetup(res, readSetup(), siteOrigin(req));
     }
 
     // Commande Twitch !config : la config sur une ligne de chat, a jour avec le setup enregistre.
@@ -1210,7 +1239,7 @@ const handleRequest = async (req, res) => {
     }
 
     if (pathname === "/") {
-      return renderHome(res, redirects);
+      return renderHome(res, redirects, siteOrigin(req));
     }
 
     renderNotFound(res, requestHost, pathname);
@@ -1362,6 +1391,8 @@ function readRegisterIdentity(req) {
   try { const identity = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")); return identity?.userId && identity?.guildId && Number(identity.e) > Date.now() ? identity : null; } catch { return null; }
 }
 
+const ABOUT_MAX_LENGTH = 1500;
+
 const DEFAULT_SITE_CONFIG = {
   title: "Rooky",
   badge: "Liens officiels",
@@ -1397,9 +1428,11 @@ function getSiteConfig() {
     title: String(config.title || "").trim() || DEFAULT_SITE_CONFIG.title,
     badge: String(config.badge || "").trim() || DEFAULT_SITE_CONFIG.badge,
     tagline: String(config.tagline || "").trim() || DEFAULT_SITE_CONFIG.tagline,
+    about: String(config.about || "").trim(),
     logoUrl: String(config.logoUrl || "").trim(),
     faviconUrl: String(config.faviconUrl || "").trim(),
     contactEmail: isValidContactEmail(config.contactEmail) ? String(config.contactEmail).trim() : "",
+    hiddenChannels: Array.isArray(config.hiddenChannels) ? config.hiddenChannels.filter((v) => typeof v === "string") : [],
     groupOrder: Array.isArray(config.groupOrder) ? config.groupOrder.filter((v) => typeof v === "string") : []
   };
 }
@@ -2391,7 +2424,7 @@ function renderAdmin(res, redirects, flash, editingRedirect = null, activeTab = 
       <td>${item.adminLabel ? `<strong>${escapeHtml(item.adminLabel)}</strong>` : `<span style="color: var(--muted)">—</span>`}</td>
       <td><code>${escapeHtml(item.source)}</code></td>
       <td>${renderTargetCell(item.target)}</td>
-      <td>${isPubliclyVisible(item) ? "Oui" : "Non"}</td>
+      <td>${isPubliclyVisible(item) ? (item.seoHidden ? "Oui (hors Google/IA)" : "Oui") : "Non"}</td>
       <td class="actions-cell">
         <form method="post" action="/admin/redirects/move">
           <input type="hidden" name="source" value="${escapeHtml(item.source)}" />
@@ -2518,6 +2551,13 @@ function renderAdmin(res, redirects, flash, editingRedirect = null, activeTab = 
             <span class="switch-track"><span class="switch-thumb"></span></span>
           </span>
           <span>Afficher ce lien sur la page d'accueil publique</span>
+        </label>
+        <label class="checkbox-label">
+          <span class="switch">
+            <input type="checkbox" name="seoHidden" ${editingRedirect && editingRedirect.seoHidden ? "checked" : ""} />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+          </span>
+          <span>Ne pas prendre en compte ce lien pour Google et les IA (il reste visible pour les visiteurs)</span>
         </label>
         <label class="checkbox-label">
           <span class="switch">
@@ -2699,6 +2739,28 @@ function renderSiteSettings(res, flash, siteConfig, redirects = []) {
     `
     : "";
 
+  const channels = detectedChannels(redirects);
+  const channelsSection = channels.length
+    ? `
+      <section class="card">
+        <h2>Chaines mises en avant</h2>
+        <p>Les chaines cochees sont affichees en grand en haut de la page d'accueil et declarees a Google comme tes chaines officielles. Decoche celles qui ne sont pas a toi (amis, partenaires) : elles restent dans leur onglet.</p>
+        <form method="post" action="/admin/site/channels" class="form-grid">
+          ${channels
+            .map(
+              (link) => `
+                <label class="checkbox-label">
+                  <input type="checkbox" name="channel" value="${escapeHtml(link.source)}" ${siteConfig.hiddenChannels.includes(link.source) ? "" : "checked"} />
+                  <span>${escapeHtml(link.platform.name)} : ${escapeHtml(link.label)} (${escapeHtml(link.channelUrl)})</span>
+                </label>`
+            )
+            .join("")}
+          <div class="form-actions"><button type="submit">Enregistrer</button></div>
+        </form>
+      </section>
+    `
+    : "";
+
   const content = `
     <header class="topbar">
       <div>
@@ -2731,6 +2793,10 @@ function renderSiteSettings(res, flash, siteConfig, redirects = []) {
           <input type="text" name="tagline" placeholder="Retrouvez ici tous mes liens et comptes officiels." value="${escapeHtml(siteConfig.tagline)}" />
         </label>
         <label>
+          <span>Description de mon activite (optionnel, affichee sur l'accueil et lue par Google et les IA)</span>
+          <textarea name="about" rows="7" maxlength="${ABOUT_MAX_LENGTH}" placeholder="Qui tu es, ce que tu fais, tes jeux, quand et ou te suivre. Mets l'essentiel dans la premiere phrase.">${escapeHtml(siteConfig.about)}</textarea>
+        </label>
+        <label>
           <span>Email de contact (optionnel, bouton « Me contacter » sur la page publique)</span>
           <input type="email" name="contactEmail" placeholder="contact@exemple.com" value="${escapeHtml(siteConfig.contactEmail)}" />
         </label>
@@ -2740,6 +2806,7 @@ function renderSiteSettings(res, flash, siteConfig, redirects = []) {
         </div>
       </form>
     </section>
+    ${channelsSection}
     ${groupOrderSection}
   `;
 
@@ -3432,7 +3499,7 @@ function planningWeek(program) {
 // d'organisation ne vont que dans le webhook (image et texte du programme de la semaine).
 const publicItems = (stream) => (stream.items || []).filter((item) => item.status !== "planning" && !item.imageOnly);
 
-function renderPublicPlanning(res, doc) {
+function renderPublicPlanning(res, doc, origin) {
   const siteConfig = getSiteConfig();
   const program = doc.program;
   const today = planningToday();
@@ -3602,7 +3669,7 @@ function renderPublicPlanning(res, doc) {
           ${program?.scheduleText ? `<p>${planningMarkdown(program.scheduleText)}</p>` : ""}
           <div class="pw-hero-status">
             ${status}
-            ${channel ? `<a class="link-button" href="https://twitch.tv/${escapeHtml(channel)}" target="_blank" rel="noreferrer">Regarder sur Twitch</a>` : ""}
+            ${channel ? `<a class="link-button" href="https://www.twitch.tv/${escapeHtml(channel)}" target="_blank" rel="me noopener">Regarder ${escapeHtml(siteConfig.title)} sur Twitch</a>` : ""}
           </div>
         </div>
         ${program?.imageUrl ? `<div class="pw-hero-side"><img src="${escapeHtml(program.imageUrl)}" alt="" referrerpolicy="no-referrer" /></div>` : ""}
@@ -3702,7 +3769,15 @@ function renderPublicPlanning(res, doc) {
   `;
 
   res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-  res.end(renderPage("Programme de la semaine", content, { wide: true }));
+  res.end(renderPage(`Programme de la semaine - ${siteConfig.title}`, content, {
+    wide: true,
+    seo: channel
+      ? {
+          url: `${origin}/planning`,
+          description: `Planning des streams de ${siteConfig.title} sur Twitch (twitch.tv/${channel}) : jours, horaires et jeux de la semaine.`
+        }
+      : null
+  }));
 }
 
 /* ------------------------------ Espace modo ------------------------------ */
@@ -5183,7 +5258,7 @@ function renderSetupSections(parsed) {
     .join("");
 }
 
-function renderPublicSetup(res, setup) {
+function renderPublicSetup(res, setup, origin) {
   const siteConfig = getSiteConfig();
   const parsed = parseSetupText(setup.text);
   const updated = setup.updatedAt
@@ -5210,7 +5285,12 @@ function renderPublicSetup(res, setup) {
       <a href="/" class="link-button secondary back-home-link">Retour à l'accueil</a>
     </main>`;
   res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-  res.end(renderPage(`${title}`, content));
+  res.end(renderPage(title, content, {
+    // /config affiche la meme page : l'adresse de reference est /setup.
+    seo: parsed.count
+      ? { url: `${origin}/setup`, description: setup.intro || `${title} : le matériel utilisé pour jouer et streamer.` }
+      : null
+  }));
 }
 
 // Script servi : setup/Mon-Setup-Twitch.ps1, copie exacte (octet pour octet, fins de ligne LF imposees par
@@ -5600,6 +5680,14 @@ const PLATFORMS = [
       '<svg viewBox="0 0 24 24" fill="white"><path d="M5 3l-2 4v12h5v2h3l2-2h4l4-4V3H5zm14 10l-3 3h-4l-2 2v-2H7V5h12v8z"/><rect x="12" y="7" width="1.6" height="4.5"/><rect x="16" y="7" width="1.6" height="4.5"/></svg>'
   },
   {
+    name: "Kick",
+    color: "#0b0e0f",
+    hosts: ["kick.com"],
+    keyword: "",
+    icon:
+      '<svg viewBox="0 0 24 24" fill="#53fc18"><path d="M4 3h6v4h2V5h2V3h6v6h-2v2h-2v2h2v2h2v6h-6v-2h-2v-2h-2v4H4z"/></svg>'
+  },
+  {
     name: "Telegram",
     color: "#26A5E4",
     hosts: ["t.me", "telegram.org", "telegram.me"],
@@ -5692,6 +5780,71 @@ function isPubliclyVisible(item) {
   return Boolean(item.public) && !item.source.startsWith("*.");
 }
 
+// Adresse propre d'une chaine (Twitch, YouTube, TikTok, Kick), ou "" si le lien mene ailleurs
+// (video, clip, categorie, autre site).
+function channelUrlOf(target) {
+  let url;
+  try {
+    url = new URL(target);
+  } catch {
+    return "";
+  }
+  const host = url.hostname.toLowerCase().replace(/^(www|m)\./, "");
+  const route = url.pathname.replace(/\/+$/, "");
+  const isChannel =
+    host === "twitch.tv"
+      ? /^\/\w{3,25}$/.test(route) && !/^\/(directory|videos|settings|search|downloads|turbo|store|jobs|login|signup)$/i.test(route)
+      : host === "youtube.com"
+        ? /^\/(@[^/]+|(channel|c|user)\/[^/]+)$/.test(route)
+        : host === "tiktok.com"
+          ? /^\/@[^/]+$/.test(route)
+          : host === "kick.com"
+            ? /^\/[\w-]{3,25}$/.test(route) && !/^\/(browse|categories|category|search|following|clips)$/i.test(route)
+            : false;
+  return isChannel ? `https://www.${host}${route}`.replace("www.kick.com", "kick.com") : "";
+}
+
+function detectedChannels(redirects) {
+  return buildPublicLinks(redirects).filter((link) => link.channelUrl && !link.seoHidden);
+}
+
+// Chaines mises en avant : celles des liens publics (sauf decochees dans Personnalisation), plus la
+// chaine Twitch du planning si aucun lien public n'y mene deja.
+function featuredChannels(publicLinks, siteConfig) {
+  const all = publicLinks.filter((link) => link.channelUrl);
+  const featured = all.filter((link) => !link.seoHidden && !siteConfig.hiddenChannels.includes(link.source));
+  const channel = planningSiteChannel();
+  const url = channel ? `https://www.twitch.tv/${channel}` : "";
+  if (url && !all.some((link) => link.channelUrl.toLowerCase() === url.toLowerCase())) {
+    const platform = PLATFORMS.find((entry) => entry.name === "Twitch");
+    featured.unshift({ source: "", href: url, channelUrl: url, label: platform.name, platform, customImageUrl: "" });
+  }
+  return featured;
+}
+
+function renderChannelRow(link) {
+  const url = new URL(link.channelUrl);
+  const handle = decodeURIComponentSafe(url.pathname.split("/").pop());
+  // Les identifiants YouTube (/channel/UC...) ne disent rien au visiteur.
+  const detail = url.pathname.startsWith("/channel/") ? "" : handle;
+  const name = link.platform.name;
+  const label = link.label.toLowerCase().includes(name.toLowerCase()) ? link.label : `${link.label} sur ${name}`;
+  return `
+    <a class="channel-row" href="${escapeHtml(link.href)}" target="_blank" rel="me noopener" style="background:${link.platform.gradient || link.platform.color}">
+      <span class="channel-icon" aria-hidden="true">${link.platform.icon}</span>
+      <span class="channel-text"><strong>${escapeHtml(label)}</strong>${detail ? `<small>${escapeHtml(detail)}</small>` : ""}</span>
+      <span aria-hidden="true">&rsaquo;</span>
+    </a>`;
+}
+
+function decodeURIComponentSafe(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function buildPublicLinks(redirects) {
   return redirects
     .filter(isPubliclyVisible)
@@ -5706,6 +5859,9 @@ function buildPublicLinks(redirects) {
       }
 
       return {
+        source: item.source,
+        seoHidden: Boolean(item.seoHidden),
+        channelUrl: channelUrlOf(resolvedTarget),
         href: `/go?to=${encodeURIComponent(item.source)}`,
         label: item.publicLabel || platform.name,
         group: (item.group || "").trim(),
@@ -5753,7 +5909,15 @@ function groupPublicLinks(publicLinks) {
   return groups;
 }
 
+// Lien exclu du referencement : non suivi (nofollow) et texte non repris par Google (data-nosnippet).
 function renderLinkRow(link) {
+  const row = renderLinkCard(link);
+  return link.seoHidden
+    ? `<div data-nosnippet style="display:contents">${row.replace('rel="noreferrer"', 'rel="nofollow noreferrer"')}</div>`
+    : row;
+}
+
+function renderLinkCard(link) {
   const isUnknownPlatform = link.platform === DEFAULT_PLATFORM;
   const autoFaviconUrl =
     isUnknownPlatform && link.targetHostname
@@ -5906,12 +6070,163 @@ function renderLinksSection(publicLinks) {
   return renderCssTabs(tabs, "home-tab", "", { hash: true });
 }
 
-function renderHome(res, redirects) {
+/* ------------------------------ Referencement ------------------------------ */
+// Adresse de reference du site : un espace ou un site principal qui a plusieurs domaines utilise
+// toujours le premier, pour que Google ne voie pas de doublons.
+function siteOrigin(req) {
+  const origin = requestOrigin(req);
+  const host = bareHost(req.headers.host);
+  const domains = currentSpace()?.domains || MAIN_SITE_HOSTS;
+  const known = domains.some((domain) => bareHost(domain) === host);
+  return known ? `${origin.split("://")[0]}://${String(domains[0]).toLowerCase()}` : origin;
+}
+
+// /go reste explorable : c'est par la que Google suit les liens vers les chaines.
+function renderRobots(res, origin) {
+  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(`User-agent: *\nDisallow: /admin\nDisallow: /modo\nDisallow: /api/\n\nSitemap: ${origin}/sitemap.xml\n`);
+}
+
+function indexablePages() {
+  const pages = [{ path: "/", label: "Profil et liens officiels" }];
+  const channel = planningSiteChannel();
+  if (channel) pages.push({ path: "/planning", label: "Planning Twitch de " + channel, updated: readPlanning(channel).receivedAt });
+  const setup = readSetup();
+  if (parseSetupText(setup.text).count) pages.push({ path: "/setup", label: "Matériel et configuration de streaming", updated: setup.updatedAt });
+  return pages;
+}
+
+function aboutParagraphs(about) {
+  return about.split(/\n\s*\n/).map((text) => text.trim()).filter(Boolean);
+}
+
+// Coupe entre deux mots, pour une meta description lisible.
+function shortText(value, max) {
+  const text = value.replace(/\s+/g, " ").trim();
+  return text.length <= max ? text : `${text.slice(0, max - 1).replace(/\s+\S*$/, "")}…`;
+}
+
+function renderLlms(res, origin) {
+  const config = getSiteConfig();
+  const links = buildPublicLinks(readRedirects());
+  const channels = featuredChannels(links, config);
+  const clean = (value) => value.replace(/\s+/g, " ").trim().replace(/[\\[\]<>*_#`]/g, "\\$&");
+  const lines = [
+    "# " + clean(config.title), "", "> " + clean(config.tagline), "",
+    ...(config.about ? ["## Activité", "", ...aboutParagraphs(config.about).flatMap((text) => [clean(text), ""])] : []),
+    "## Pages publiques", "",
+    ...indexablePages().map(page => `- [${clean(page.label)}](<${origin}${page.path}>)`)
+  ];
+  if (channels.length) {
+    lines.push("", "## Chaînes officielles", "");
+    for (const link of channels) {
+      const label = link.label === link.platform.name ? link.label : link.platform.name + " — " + link.label;
+      lines.push(`- [${clean(label)}](<${link.channelUrl}>)`);
+    }
+  }
+  const otherLinks = links.filter(link => !link.channelUrl && !link.seoHidden);
+  if (otherLinks.length) {
+    lines.push("", "## Autres liens publics", "");
+    for (const link of otherLinks) {
+      lines.push(`- [${clean(link.label)}](<${origin}${link.href}>)`);
+    }
+  }
+  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(lines.join("\n") + "\n");
+}
+
+function renderSitemap(res, origin) {
+  const pages = indexablePages();
+  const urls = pages.map(({ path: page, updated }) => {
+    const date = updated ? new Date(updated) : null;
+    const lastmod = date && !Number.isNaN(date.getTime()) ? `<lastmod>${date.toISOString()}</lastmod>` : "";
+    return `  <url><loc>${escapeHtml(origin + page)}</loc>${lastmod}</url>`;
+  });
+  res.writeHead(200, { "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join("\n")}\n</urlset>\n`);
+}
+
+// Balises d'une page publique. Sans seo (admin, connexion, erreurs) : la page n'est pas indexee.
+function renderSeoTags(title, seo) {
+  if (!seo) return `<meta name="robots" content="noindex" />`;
+  const config = getSiteConfig();
+  const description = String(seo.description || "").replace(/\s+/g, " ").trim().slice(0, 300);
+  const home = new URL("/", seo.url).href;
+  const structured = {
+    "@context": "https://schema.org",
+    "@type": "WebPage",
+    "@id": seo.url + "#page",
+    url: seo.url,
+    name: title,
+    description,
+    inLanguage: "fr",
+    isPartOf: { "@type": "WebSite", "@id": home + "#site", url: home, name: config.title },
+    about: { "@id": home + "#person", "@type": "Person", name: config.title, url: home },
+    ...seo.jsonLd
+  };
+  const meta = (attr, name, value) => (value ? `<meta ${attr}="${name}" content="${escapeHtml(value)}" />` : "");
+  return [
+    meta("name", "description", description),
+    `<link rel="help" type="text/plain" title="Guide du site pour les IA" href="${escapeHtml(home)}llms.txt" />`,
+    `<link rel="canonical" href="${escapeHtml(seo.url)}" />`,
+    meta("property", "og:type", "website"),
+    meta("property", "og:locale", "fr_FR"),
+    meta("property", "og:site_name", config.title),
+    meta("property", "og:title", title),
+    meta("property", "og:description", description),
+    meta("property", "og:url", seo.url),
+    meta("property", "og:image", config.logoUrl),
+    meta("name", "twitter:card", "summary"),
+    `<script type="application/ld+json">${JSON.stringify(structured).replace(/</g, "\\u003c")}</script>`
+  ].filter(Boolean).join("\n      ");
+}
+
+function renderHome(res, redirects, origin) {
   const siteConfig = getSiteConfig();
   const publicLinks = buildPublicLinks(redirects);
-  const linksList = renderLinksSection(publicLinks);
+  const channels = featuredChannels(publicLinks, siteConfig);
+  const linksList = renderLinksSection(publicLinks.filter((link) => !channels.includes(link)));
+  const channelsList = channels.length
+    ? `<nav class="channels" aria-labelledby="channels-title">
+        <h2 id="channels-title">Mes chaînes</h2>
+        ${channels.map(renderChannelRow).join("")}
+      </nav>`
+    : "";
+  const platformNames = [...new Set(channels.map((link) => link.platform.name))];
+  const platformText = new Intl.ListFormat("fr", { type: "conjunction" }).format(platformNames);
+  const pageTitle = platformNames.length
+    ? `${siteConfig.title} - ${platformText} : liens officiels`
+    : `${siteConfig.title} - Mes liens officiels`;
+  // La description de l'activite, si elle est remplie, remplace le texte de presentation.
+  const description = siteConfig.about
+    ? shortText(siteConfig.about, 300)
+    : platformNames.length
+      ? `${siteConfig.title} sur ${platformText}. ${siteConfig.tagline}`
+      : siteConfig.tagline;
+  const aboutSection = siteConfig.about
+    ? `<section class="about" aria-labelledby="about-title">
+        <h2 id="about-title">À propos de ${escapeHtml(siteConfig.title)}</h2>
+        ${aboutParagraphs(siteConfig.about).map((text) => `<p>${escapeHtml(text).replace(/\n/g, "<br />")}</p>`).join("")}
+      </section>`
+    : "";
+  const jsonLd = {
+    "@context": "https://schema.org",
+    "@type": "ProfilePage",
+    url: `${origin}/`,
+    name: pageTitle,
+    inLanguage: "fr",
+    mainEntity: {
+      "@id": origin + "/#person",
+      "@type": "Person",
+      name: siteConfig.title,
+      url: `${origin}/`,
+      description: siteConfig.about ? siteConfig.about.replace(/\s+/g, " ") : siteConfig.tagline,
+      ...(siteConfig.logoUrl ? { image: siteConfig.logoUrl } : {}),
+      ...(channels.length ? { sameAs: [...new Set(channels.map((link) => link.channelUrl))] } : {})
+    }
+  };
   const logoMarkup = siteConfig.logoUrl
-    ? `<img class="profile-logo" src="${escapeHtml(siteConfig.logoUrl)}" alt="" />`
+    ? `<img class="profile-logo" src="${escapeHtml(siteConfig.logoUrl)}" alt="Logo de ${escapeHtml(siteConfig.title)}" />`
     : "";
   const content = `
     <section class="profile-card">
@@ -5920,6 +6235,7 @@ function renderHome(res, redirects) {
       <span class="hero-badge">${escapeHtml(siteConfig.badge)}</span>
       <h1>${escapeHtml(siteConfig.title)}</h1>
       <p>${escapeHtml(siteConfig.tagline)}</p>
+      ${channelsList}
       ${
         // Bouton vers la page publique du programme, des que le site a une chaine (page Planning).
         planningSiteChannel()
@@ -5968,14 +6284,15 @@ function renderHome(res, redirects) {
             </script>`
           : ""
       }
+      ${aboutSection}
     </section>
     <footer class="site-footer">
-      <a href="/admin" class="footer-link">Administration</a>
+      <a href="/admin" class="footer-link" rel="nofollow">Administration</a>
     </footer>
   `;
 
   res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-  res.end(renderPage(`${siteConfig.title} - Mes liens officiels`, content));
+  res.end(renderPage(pageTitle, content, { seo: { url: `${origin}/`, description, jsonLd } }));
 }
 
 function renderNotFound(res, requestHost, pathname) {
@@ -6148,7 +6465,7 @@ function renderSideNav(side) {
   </aside>`;
 }
 
-function renderPage(title, content, { wide = false, side = null } = {}) {
+function renderPage(title, content, { wide = false, side = null, seo = null } = {}) {
   const faviconUrl = getSiteConfig().faviconUrl;
   return `<!doctype html>
   <html lang="fr">
@@ -6156,6 +6473,7 @@ function renderPage(title, content, { wide = false, side = null } = {}) {
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1" />
       <title>${escapeHtml(title)}</title>
+      ${renderSeoTags(title, seo)}
       ${faviconUrl ? `<link rel="icon" href="${escapeHtml(faviconUrl)}" />` : ""}
       <style>
         :root {
@@ -6314,6 +6632,16 @@ function renderPage(title, content, { wide = false, side = null } = {}) {
             animation: none;
           }
         }
+        .channels { position: relative; display: grid; gap: 12px; margin: 24px 0 18px; text-align: left; }
+        .channels h2 { margin: 0; font-size: 1.15rem; text-align: center; }
+        .about { position: relative; margin: 24px 0 6px; text-align: left; }
+        .about h2 { margin: 0 0 8px; font-size: 1.15rem; }
+        .about p { margin: 0 0 10px; }
+        .channel-row { display: flex; align-items: center; gap: 14px; padding: 16px 18px; border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 16px; color: #fff; text-decoration: none; transition: transform 0.15s ease, box-shadow 0.15s ease; }
+        .channel-row:hover { transform: translateY(-2px); box-shadow: 0 12px 24px rgba(0, 0, 0, 0.35); }
+        .channel-icon { flex: 0 0 auto; width: 32px; height: 32px; }
+        .channel-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+        .channel-text strong, .channel-text small { display: block; }
         .links-list {
           position: relative;
           display: flex;
@@ -6635,13 +6963,14 @@ function renderPage(title, content, { wide = false, side = null } = {}) {
           border-radius: 12px;
           font: inherit;
         }
-        input, select {
+        input, select, textarea[name="about"] {
           width: 100%;
           padding: 12px 14px;
           border: 1px solid var(--line);
           background: rgba(255, 255, 255, 0.04);
           color: var(--ink);
         }
+        textarea[name="about"] { border-radius: 12px; font: inherit; resize: vertical; }
         select option {
           background: var(--panel);
           color: var(--ink);
