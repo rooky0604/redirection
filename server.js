@@ -1435,7 +1435,7 @@ const ABOUT_MAX_LENGTH = 1500;
 // Modele montre dans l'encart de la description (jamais publie tel quel).
 const aboutExample = (name) => `${name} est un streamer français présent sur Twitch, spécialisé dans [les jeux de survie et d'aventure]. Il est en direct [le mardi, le jeudi et le dimanche à partir de 21 h] sur twitch.tv/[ton_pseudo].
 
-Il stream depuis [2021] et joue surtout à [Minecraft, Rust et Subnautica]. Ses lives se déroulent dans une ambiance [détendue et conviviale], avec beaucoup d'échanges avec le chat.
+Il stream depuis [2021] et joue en ce moment à {jeux|Minecraft et Rust}. Ses lives se déroulent dans une ambiance [détendue et conviviale], avec beaucoup d'échanges avec le chat.
 
 Il publie aussi ses meilleurs moments sur YouTube ([@ton_pseudo]) et TikTok ([@ton_pseudo]). Sa communauté se retrouve sur Discord pour [discuter, jouer ensemble et suivre les annonces].
 
@@ -2843,8 +2843,10 @@ function renderSiteSettings(res, flash, siteConfig, redirects = []) {
           <textarea name="about" rows="8" maxlength="${ABOUT_MAX_LENGTH}" spellcheck="true" lang="fr">
 ${escapeHtml(siteConfig.about)}</textarea>
         </label>
+        <p><strong>Jeux automatiques :</strong> écris <code>{jeux}</code> dans ton texte, il est remplacé par tes ${RECENT_GAMES_MAX} derniers jeux du planning. Avec <code>{jeux|RedM et GTA}</code>, « RedM et GTA » s'affiche tant qu'aucun jeu n'est connu.<br />En ce moment : <strong>${escapeHtml(recentGames().join(", ") || "aucun jeu connu, en attente du prochain programme")}</strong></p>
         <div class="form-actions"><button type="submit">Publier</button></div>
       </form>
+      ${/\{\s*jeux/i.test(siteConfig.about) ? `<p>Texte affiché actuellement :</p><p style="white-space:pre-wrap;border-left:3px solid var(--accent);padding-left:14px;">${escapeHtml(publicAbout(siteConfig.about))}</p>` : ""}
       <details style="margin-top:16px;">
         <summary style="cursor:pointer;">Voir un exemple pour un streamer</summary>
         <p>Copie ce modèle, remplace tout ce qui est entre crochets et supprime les phrases qui ne te concernent pas.</p>
@@ -3240,8 +3242,47 @@ function readPlanning(channel) {
     // Republication quotidienne de 08:00 : jour deja traite, dernier nouveau message.
     imageRepostDay: parsed.imageRepostDay || "",
     imageNewAt: parsed.imageNewAt || 0,
-    imageError: parsed.imageError || ""
+    imageError: parsed.imageError || "",
+    // Jeux par jour de stream ({ "AAAA-MM-JJ": ["RedM"] }), gardes apres la semaine : {jeux} de la description.
+    gameDays: parsed.gameDays && typeof parsed.gameDays === "object" ? parsed.gameDays : {}
   };
+}
+
+const RECENT_GAMES_DAYS = 60;
+const RECENT_GAMES_MAX = 3;
+// Categories Twitch qui ne sont pas des jeux.
+const NOT_GAMES = /^(just chatting|discussions?|irl|special events|music|musique|always on|i'm only sleeping|talk shows? (&|and) podcasts|software and game development|co-working( (&|and) studying)?|travel (&|and) outdoors|food (&|and) drink|art|asmr|sports)$/i;
+
+// Ajoute les jeux du programme recu. Les jours a venir sont remplaces (un stream peut etre annule ou
+// changer de jeu) ; les jours passes restent quand le programme ne les detaille plus.
+function rememberGames(gameDays, program) {
+  const today = planningToday();
+  const kept = Object.fromEntries(Object.entries(gameDays).filter(([date]) => date < today));
+  const received = {};
+  for (const day of program.days) {
+    if (day.cancelled || day.postponed) {
+      if (!received[day.date]) delete kept[day.date];
+      continue;
+    }
+    const games = publicItems(day).map((item) => item.category.trim()).filter((name) => name && !NOT_GAMES.test(name));
+    if (games.length) received[day.date] = [...new Set([...(received[day.date] || []), ...games])];
+  }
+  const dates = Object.entries({ ...kept, ...received }).sort(([a], [b]) => (a < b ? 1 : -1));
+  const limit = planningAddDays(today, -RECENT_GAMES_DAYS);
+  // Longue pause : les derniers streams connus restent, meme anciens.
+  return Object.fromEntries(dates.filter(([date], index) => date >= limit || index < 3));
+}
+
+// Derniers jeux streames ou prevus, du plus recent au plus ancien.
+function recentGames() {
+  const days = Object.entries(readPlanning(planningSiteChannel()).gameDays).sort(([a], [b]) => (a < b ? 1 : -1));
+  return [...new Set(days.flatMap(([, games]) => (Array.isArray(games) ? games : [])))].slice(0, RECENT_GAMES_MAX);
+}
+
+// Description publique : {jeux} devient les jeux recents du planning, ou le texte de secours ({jeux|RedM}).
+function publicAbout(about, games = recentGames()) {
+  const list = new Intl.ListFormat("fr", { type: "conjunction" }).format(games);
+  return about.replace(/\{\s*jeux\s*(?:\|([^{}]*))?\}/gi, (_, fallback) => list || (fallback || "").trim() || "ses jeux du moment");
 }
 
 function writePlanning(doc) {
@@ -3395,7 +3436,8 @@ async function handlePlanningSync(req, res) {
   if (body.event !== "program") {
     return sendJson(res, 400, { error: "Evenement inconnu." });
   }
-  writePlanning({ ...doc, program: cleanPlanningProgram(body), receivedAt: Date.now() });
+  const program = cleanPlanningProgram(body);
+  writePlanning({ ...doc, program, gameDays: rememberGames(doc.gameDays, program), receivedAt: Date.now() });
   // L'image Discord suit le planning (modifiee sur place, seulement si elle change). Programme
   // (re)publie sur Discord par rooky-tv (« Effacer et reposter », nouveau jour) : la photo est
   // reposte elle aussi, en nouveau message (l'ancien est efface).
@@ -6192,6 +6234,7 @@ function shortText(value, max) {
 
 function renderLlms(res, origin) {
   const config = getSiteConfig();
+  config.about = publicAbout(config.about);
   const links = buildPublicLinks(readRedirects());
   const channels = featuredChannels(links, config).filter((link) => !link.seoHidden);
   const clean = (value) => value.replace(/\s+/g, " ").trim().replace(/[\\[\]<>*_#`]/g, "\\$&");
@@ -6267,6 +6310,7 @@ function renderSeoTags(title, seo) {
 
 function renderHome(res, redirects, origin) {
   const siteConfig = getSiteConfig();
+  siteConfig.about = publicAbout(siteConfig.about);
   const publicLinks = buildPublicLinks(redirects);
   const channels = featuredChannels(publicLinks, siteConfig);
   const linksList = renderLinksSection(publicLinks.filter((link) => !channels.includes(link)));
