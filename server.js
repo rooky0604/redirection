@@ -448,7 +448,7 @@ const handleRequest = async (req, res) => {
         return;
       }
 
-      return renderSiteSettings(res, getFlashMessage(url), getSiteConfig(), readRedirects());
+      return renderSiteSettings(res, getFlashMessage(url), getSiteConfig(), readRedirects(), siteOrigin(req));
     }
 
     if (pathname === "/admin/site" && method === "POST") {
@@ -2702,7 +2702,7 @@ function renderAdmin(res, redirects, flash, editingRedirect = null, activeTab = 
   res.end(renderPage("Administration", content, { wide: true, side: { who: "admin", active: "redirects" } }));
 }
 
-function renderSiteSettings(res, flash, siteConfig, redirects = []) {
+function renderSiteSettings(res, flash, siteConfig, redirects, origin) {
   const messages = renderMessages(flash);
   const groupNames = Array.from(new Set(redirects.map((item) => (item.group || "").trim()).filter(Boolean)));
   const orderedGroups = applyGroupOrder(groupNames, siteConfig.groupOrder);
@@ -2841,6 +2841,12 @@ ${escapeHtml(siteConfig.about)}</textarea>
       </form>
       <p>${siteConfig.about ? "Texte complet affiché actuellement :" : "Exemple de phrase à adapter (remplace ce qui est entre crochets) :"}</p>
       <p style="white-space:pre-wrap;border-left:3px solid var(--accent);padding-left:14px;">${escapeHtml(siteConfig.about ? publicAbout(siteConfig, buildPublicLinks(redirects)) : aboutExample(siteConfig.title))}</p>
+    </section>
+    <section class="card">
+      <h2>Lien à donner à Google</h2>
+      <p>Dans <a href="https://search.google.com/search-console" target="_blank" rel="noreferrer">Google Search Console</a>, ouvre « Sitemaps », colle cette adresse et clique sur « Envoyer ». À faire une seule fois : elle se met à jour toute seule.</p>
+      <input type="text" readonly aria-label="Adresse du sitemap" value="${escapeHtml(origin)}/sitemap.xml" onclick="this.select()" />
+      <p><a href="/sitemap.xml" target="_blank">Voir le sitemap</a> · <a href="/llms.txt" target="_blank">Voir ce que lisent les IA</a></p>
     </section>
     <section class="card">
       <h2>Identite de la page</h2>
