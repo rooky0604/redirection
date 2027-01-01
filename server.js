@@ -931,7 +931,7 @@ const handleRequest = async (req, res) => {
         updatedAt: new Date().toISOString(),
         adminLabel: (form.adminLabel || "").trim(),
         public: form.public === "on",
-        seoHidden: form.seoHidden === "on",
+        seoHidden: form.seoVisible !== "on",
         publicLabel: (form.publicLabel || "").trim(),
         group: (form.groupNew || "").trim() || (form.groupSelect || "").trim(),
         useFinalLink,
@@ -2424,7 +2424,8 @@ function renderAdmin(res, redirects, flash, editingRedirect = null, activeTab = 
       <td>${item.adminLabel ? `<strong>${escapeHtml(item.adminLabel)}</strong>` : `<span style="color: var(--muted)">—</span>`}</td>
       <td><code>${escapeHtml(item.source)}</code></td>
       <td>${renderTargetCell(item.target)}</td>
-      <td>${isPubliclyVisible(item) ? (item.seoHidden ? "Oui (hors Google/IA)" : "Oui") : "Non"}</td>
+      <td>${isPubliclyVisible(item) ? "Oui" : "Non"}</td>
+      <td>${isPubliclyVisible(item) ? (item.seoHidden ? "Non" : "Oui") : "—"}</td>
       <td class="actions-cell">
         <form method="post" action="/admin/redirects/move">
           <input type="hidden" name="source" value="${escapeHtml(item.source)}" />
@@ -2458,7 +2459,8 @@ function renderAdmin(res, redirects, flash, editingRedirect = null, activeTab = 
             <th>Label</th>
             <th>Source</th>
             <th>Cible</th>
-            <th>Public</th>
+            <th>Page d'accueil</th>
+            <th>Google / IA</th>
             <th>Ordre / Action</th>
           </tr>
         </thead>
@@ -2550,14 +2552,14 @@ function renderAdmin(res, redirects, flash, editingRedirect = null, activeTab = 
             <input type="checkbox" name="public" ${editingRedirect && editingRedirect.public ? "checked" : ""} />
             <span class="switch-track"><span class="switch-thumb"></span></span>
           </span>
-          <span>Afficher ce lien sur la page d'accueil publique</span>
+          <span><strong>Afficher sur la page d'accueil</strong><br />Les visiteurs voient ce lien.</span>
         </label>
         <label class="checkbox-label">
           <span class="switch">
-            <input type="checkbox" name="seoHidden" ${editingRedirect && editingRedirect.seoHidden ? "checked" : ""} />
+            <input type="checkbox" name="seoVisible" ${editingRedirect && editingRedirect.seoHidden ? "" : "checked"} />
             <span class="switch-track"><span class="switch-thumb"></span></span>
           </span>
-          <span>Ne pas prendre en compte ce lien pour Google et les IA (il reste visible pour les visiteurs)</span>
+          <span><strong>Référencer ce lien (Google et IA)</strong><br />Désactivé : le lien reste sur la page d'accueil, mais il n'est pas signalé à Google ni aux IA. Sans effet si le lien n'est pas affiché sur l'accueil.</span>
         </label>
         <label class="checkbox-label">
           <span class="switch">
@@ -2569,7 +2571,7 @@ function renderAdmin(res, redirects, flash, editingRedirect = null, activeTab = 
         <p>La cible peut etre une URL externe ou une source deja enregistree. L'application resout alors la destination finale avant de repondre en 301.</p>
         <p>Cochez "Utiliser le lien final pour ce lien" si vous n'avez pas besoin d'une redirection source fonctionnelle : l'URL souhaitee devient facultative, et seule la cible finale sera utilisee sur la page publique.</p>
         <p>Chaque menu/groupe cree devient un onglet sur la page d'accueil publique, et les liens que vous y ajoutez apparaissent a l'interieur. Utilisez les fleches dans les listes ci-dessous pour changer l'ordre d'affichage.</p>
-        <p>Note: une source generique <code>*.domaine.fr</code> ne peut jamais apparaitre comme lien public individuel, meme si la case est cochee. La colonne "Public" reflete l'etat reel sur la page d'accueil.</p>
+        <p>Note: une source generique <code>*.domaine.fr</code> ne peut jamais apparaitre comme lien public individuel, meme si la case est cochee. La colonne "Page d'accueil" reflete l'etat reel sur la page d'accueil.</p>
         <p>L'image personnalisee remplace l'icone (ou la favicon detectee automatiquement) affichee sur la page publique pour ce lien, y compris la pochette Spotify ou la bannière Steam si applicable.</p>
         <div class="form-actions">
           <button type="submit">${submitLabel}</button>
