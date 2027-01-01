@@ -1433,13 +1433,7 @@ function readRegisterIdentity(req) {
 
 const ABOUT_MAX_LENGTH = 1500;
 // Modele montre dans l'encart de la description (jamais publie tel quel).
-const aboutExample = (name) => `${name} est un streamer français présent sur Twitch, spécialisé dans [les jeux de survie et d'aventure]. Il est en direct [le mardi, le jeudi et le dimanche à partir de 21 h] sur twitch.tv/[ton_pseudo].
-
-Il stream depuis [2021] et joue en ce moment à {jeux|Minecraft et Rust}. Ses lives se déroulent dans une ambiance [détendue et conviviale], avec beaucoup d'échanges avec le chat.
-
-Il publie aussi ses meilleurs moments sur YouTube ([@ton_pseudo]) et TikTok ([@ton_pseudo]). Sa communauté se retrouve sur Discord pour [discuter, jouer ensemble et suivre les annonces].
-
-Le planning de la semaine, sa configuration PC et tous ses liens officiels sont disponibles sur [adresse de ton site].`;
+const aboutExample = (name) => `${name} est un streamer et créateur de contenu francophone, connu pour ses lives de [jeu de rôle (RP)].`;
 
 const DEFAULT_SITE_CONFIG = {
   title: "Rooky",
@@ -2836,22 +2830,17 @@ function renderSiteSettings(res, flash, siteConfig, redirects = []) {
     ${messages}
     <section class="card">
       <h2>Description de mon activité</h2>
-      <p>Affichée sur l'accueil et lue par Google et les IA. Écris à la troisième personne (« Rooky est… ») : qui tu es, tes jeux, tes horaires, où te suivre. Mets l'essentiel dans la première phrase.</p>
+      <p>Une ou deux phrases simples suffisent, à la troisième personne : qui tu es et ce que tu fais. Tes jeux du moment, tes réseaux et les pages du site sont ajoutés et mis à jour automatiquement. Le tout est affiché sur l'accueil et lu par Google et les IA.</p>
       <form method="post" action="/admin/site/about" class="form-grid">
         <label>
           <span>Ton texte (${ABOUT_MAX_LENGTH} caractères maximum)</span>
-          <textarea name="about" rows="8" maxlength="${ABOUT_MAX_LENGTH}" spellcheck="true" lang="fr">
+          <textarea name="about" rows="4" maxlength="${ABOUT_MAX_LENGTH}" spellcheck="true" lang="fr">
 ${escapeHtml(siteConfig.about)}</textarea>
         </label>
-        <p><strong>Jeux automatiques :</strong> écris <code>{jeux}</code> dans ton texte, il est remplacé par tes ${RECENT_GAMES_MAX} derniers jeux du planning. Avec <code>{jeux|RedM et GTA}</code>, « RedM et GTA » s'affiche tant qu'aucun jeu n'est connu.<br />En ce moment : <strong>${escapeHtml(recentGames().join(", ") || "aucun jeu connu, en attente du prochain programme")}</strong></p>
         <div class="form-actions"><button type="submit">Publier</button></div>
       </form>
-      ${/\{\s*jeux/i.test(siteConfig.about) ? `<p>Texte affiché actuellement :</p><p style="white-space:pre-wrap;border-left:3px solid var(--accent);padding-left:14px;">${escapeHtml(publicAbout(siteConfig.about))}</p>` : ""}
-      <details style="margin-top:16px;">
-        <summary style="cursor:pointer;">Voir un exemple pour un streamer</summary>
-        <p>Copie ce modèle, remplace tout ce qui est entre crochets et supprime les phrases qui ne te concernent pas.</p>
-        <p style="white-space:pre-wrap;user-select:all;border-left:3px solid var(--accent);padding-left:14px;">${escapeHtml(aboutExample(siteConfig.title))}</p>
-      </details>
+      <p>${siteConfig.about ? "Texte complet affiché actuellement :" : "Exemple de phrase à adapter (remplace ce qui est entre crochets) :"}</p>
+      <p style="white-space:pre-wrap;border-left:3px solid var(--accent);padding-left:14px;">${escapeHtml(siteConfig.about ? publicAbout(siteConfig, buildPublicLinks(redirects)) : aboutExample(siteConfig.title))}</p>
     </section>
     <section class="card">
       <h2>Identite de la page</h2>
@@ -3279,10 +3268,31 @@ function recentGames() {
   return [...new Set(days.flatMap(([, games]) => (Array.isArray(games) ? games : [])))].slice(0, RECENT_GAMES_MAX);
 }
 
-// Description publique : {jeux} devient les jeux recents du planning, ou le texte de secours ({jeux|RedM}).
-function publicAbout(about, games = recentGames()) {
-  const list = new Intl.ListFormat("fr", { type: "conjunction" }).format(games);
-  return about.replace(/\{\s*jeux\s*(?:\|([^{}]*))?\}/gi, (_, fallback) => list || (fallback || "").trim() || "ses jeux du moment");
+const SOCIAL_PLATFORMS = ["Instagram", "X (Twitter)", "Facebook", "Snapchat", "Telegram", "WhatsApp", "Discord"];
+
+// Description publique : le texte de l'encart, puis ce que le site sait deja (jeux du planning, reseaux
+// references, pages). {jeux} ou {jeux|secours} dans le texte place les jeux a cet endroit.
+function publicAbout(config, publicLinks) {
+  if (!config.about) return "";
+  const list = (items) => new Intl.ListFormat("fr", { type: "conjunction" }).format(items);
+  const games = list(recentGames());
+  const marker = /\{\s*jeux\s*(?:\|([^{}]*))?\}/gi;
+  const text = config.about.replace(marker, (_, fallback) => games || (fallback || "").trim() || "ses jeux du moment");
+
+  const socials = [
+    ...featuredChannels(publicLinks, config),
+    ...publicLinks.filter((link) => SOCIAL_PLATFORMS.includes(link.platform.name))
+  ]
+    .filter((link) => !link.seoHidden)
+    .map((link) => `${link.platform.name}${link.handle ? ` (${link.handle})` : ""}`);
+  const pages = indexablePages().map((page) => ({ "/planning": "planning des streams", "/setup": "configuration PC" })[page.path]).filter(Boolean);
+
+  return [
+    text,
+    games && text === config.about ? `Jeux du moment : ${games}.` : "",
+    socials.length ? `Réseaux officiels : ${list([...new Set(socials)])}.` : "",
+    `À retrouver sur ce site : ${list([...pages, "liens officiels"])}.`
+  ].filter(Boolean).join("\n\n");
 }
 
 function writePlanning(doc) {
@@ -5929,6 +5939,14 @@ function isReferenced(item, seoGroups = getSiteConfig().seoGroups) {
   return item.seo === "on" || (item.seo !== "off" && seoGroups.includes((item.group || "").trim()));
 }
 
+// Pseudo du compte (Twitch, YouTube, TikTok, Kick, Instagram, X), ou "" s'il n'est pas dans l'adresse.
+function accountHandleOf(target) {
+  const channel = channelUrlOf(target);
+  if (channel) return /\/channel\//.test(channel) ? "" : decodeURIComponentSafe(channel.split("/").pop());
+  const match = /^https?:\/\/(?:www\.)?(?:instagram|x|twitter)\.com\/([\w.]{2,30})\/?(?:\?.*)?$/i.exec(target);
+  return match && !/^(home|explore|reels?|p|i|intent|share|search)$/i.test(match[1]) ? `@${match[1]}` : "";
+}
+
 function detectedChannels(redirects) {
   return buildPublicLinks(redirects).filter((link) => link.channelUrl);
 }
@@ -5942,7 +5960,7 @@ function featuredChannels(publicLinks, siteConfig) {
   const url = channel ? `https://www.twitch.tv/${channel}` : "";
   if (url && !all.some((link) => link.channelUrl.toLowerCase() === url.toLowerCase())) {
     const platform = PLATFORMS.find((entry) => entry.name === "Twitch");
-    featured.unshift({ source: "", href: url, channelUrl: url, label: platform.name, platform, customImageUrl: "" });
+    featured.unshift({ source: "", href: url, channelUrl: url, handle: channel, label: platform.name, platform, customImageUrl: "" });
   }
   return featured;
 }
@@ -5988,6 +6006,7 @@ function buildPublicLinks(redirects) {
         source: item.source,
         seoHidden: !isReferenced(item, seoGroups),
         channelUrl: channelUrlOf(resolvedTarget),
+        handle: accountHandleOf(resolvedTarget),
         href: `/go?to=${encodeURIComponent(item.source)}`,
         label: item.publicLabel || platform.name,
         group: (item.group || "").trim(),
@@ -6234,8 +6253,8 @@ function shortText(value, max) {
 
 function renderLlms(res, origin) {
   const config = getSiteConfig();
-  config.about = publicAbout(config.about);
   const links = buildPublicLinks(readRedirects());
+  config.about = publicAbout(config, links);
   const channels = featuredChannels(links, config).filter((link) => !link.seoHidden);
   const clean = (value) => value.replace(/\s+/g, " ").trim().replace(/[\\[\]<>*_#`]/g, "\\$&");
   const lines = [
@@ -6310,8 +6329,8 @@ function renderSeoTags(title, seo) {
 
 function renderHome(res, redirects, origin) {
   const siteConfig = getSiteConfig();
-  siteConfig.about = publicAbout(siteConfig.about);
   const publicLinks = buildPublicLinks(redirects);
+  siteConfig.about = publicAbout(siteConfig, publicLinks);
   const channels = featuredChannels(publicLinks, siteConfig);
   const linksList = renderLinksSection(publicLinks.filter((link) => !channels.includes(link)));
   const channelsList = channels.length
