@@ -1432,6 +1432,14 @@ function readRegisterIdentity(req) {
 }
 
 const ABOUT_MAX_LENGTH = 1500;
+// Modele montre dans l'encart de la description (jamais publie tel quel).
+const aboutExample = (name) => `${name} est un streamer français présent sur Twitch, spécialisé dans [les jeux de survie et d'aventure]. Il est en direct [le mardi, le jeudi et le dimanche à partir de 21 h] sur twitch.tv/[ton_pseudo].
+
+Il stream depuis [2021] et joue surtout à [Minecraft, Rust et Subnautica]. Ses lives se déroulent dans une ambiance [détendue et conviviale], avec beaucoup d'échanges avec le chat.
+
+Il publie aussi ses meilleurs moments sur YouTube ([@ton_pseudo]) et TikTok ([@ton_pseudo]). Sa communauté se retrouve sur Discord pour [discuter, jouer ensemble et suivre les annonces].
+
+Le planning de la semaine, sa configuration PC et tous ses liens officiels sont disponibles sur [adresse de ton site].`;
 
 const DEFAULT_SITE_CONFIG = {
   title: "Rooky",
@@ -2837,6 +2845,11 @@ ${escapeHtml(siteConfig.about)}</textarea>
         </label>
         <div class="form-actions"><button type="submit">Publier</button></div>
       </form>
+      <details style="margin-top:16px;">
+        <summary style="cursor:pointer;">Voir un exemple pour un streamer</summary>
+        <p>Copie ce modèle, remplace tout ce qui est entre crochets et supprime les phrases qui ne te concernent pas.</p>
+        <p style="white-space:pre-wrap;user-select:all;border-left:3px solid var(--accent);padding-left:14px;">${escapeHtml(aboutExample(siteConfig.title))}</p>
+      </details>
     </section>
     <section class="card">
       <h2>Identite de la page</h2>
